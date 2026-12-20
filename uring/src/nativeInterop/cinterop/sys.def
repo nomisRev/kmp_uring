@@ -1,0 +1,16 @@
+package = uring.sys
+---
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+
+// A raw system call: the result, or -errno.
+static inline long u_syscall6(long n, long a, long b, long c, long d, long e, long f) {
+    long r = syscall(n, a, b, c, d, e, f);
+    return r < 0 ? -errno : r;
+}
+
+static inline void u_memmove(long dst, long src, long n) {
+    memmove((void *) dst, (const void *) src, (size_t) n);
+}

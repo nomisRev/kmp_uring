@@ -1,0 +1,12 @@
+plugins { kotlin("multiplatform") }
+
+// HTTP/1.1 on the uring core: request heads parsed where the kernel wrote them.
+kotlin {
+    jvm()
+    jvmToolchain(25)
+    linuxX64()
+    linuxArm64()
+    sourceSets {
+        commonMain.dependencies { api(project(":uring")) }
+    }
+}
