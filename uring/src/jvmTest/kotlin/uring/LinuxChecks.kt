@@ -23,11 +23,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-// Run against the packaged MR JAR, not exploded Gradle classes (scripts/check-uring.sh).
+// Run against the packaged JAR, not exploded Gradle classes (scripts/check-uring.sh).
 fun main() {
     val backend = Class.forName("uring.Backend").getResource("Backend.class").toString()
     println("Java ${Runtime.version()} $backend")
-    check(("META-INF/versions/22" in backend) == (Runtime.version().feature() >= 22))
     // Deliberately fill the CQ before draining. Successful submits, overflow
     // and spill must give us exactly one CQE per NOP.
     val ring = Ring(4)

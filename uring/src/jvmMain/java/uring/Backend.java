@@ -1,66 +1,48 @@
 package uring;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.util.Objects;
-import sun.misc.Unsafe;
+import java.lang.foreign.*;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+import static java.lang.foreign.ValueLayout.*;
 
 final class Backend {
-    private static final Unsafe U;
-    private static final long BASE = Unsafe.ARRAY_BYTE_BASE_OFFSET;
+    private static final Linker LINKER = Linker.nativeLinker();
+    private static final StructLayout STATE = Linker.Option.captureStateLayout();
+    private static final long ERRNO = STATE.byteOffset(MemoryLayout.PathElement.groupElement("errno"));
+    private static final ThreadLocal<MemorySegment> CALL_STATE =
+        ThreadLocal.withInitial(() -> Arena.ofAuto().allocate(STATE));
+    private static final MethodHandle SYSCALL = LINKER.downcallHandle(
+        LINKER.defaultLookup().find("syscall").orElseThrow(),
+        FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
+        Linker.Option.firstVariadicArg(1), Linker.Option.captureCallState("errno"));
 
-    static {
-        try {
-            var field = Unsafe.class.getDeclaredField("theUnsafe");
-            field.setAccessible(true);
-            U = (Unsafe) field.get(null);
-            var arch = switch (System.getProperty("os.arch")) {
-                case "amd64", "x86_64" -> "x86_64";
-                case "aarch64", "arm64" -> "aarch64";
-                default -> throw new UnsupportedOperationException("Unsupported CPU");
-            };
-            var path = Files.createTempFile("uring-", ".so");
-            try (var lib = Backend.class.getResourceAsStream("/uring/linux-" + arch + ".so")) {
-                if (lib == null) throw new IOException("Missing JNI shim for " + arch);
-                try (var out = Files.newOutputStream(path)) {
-                    lib.transferTo(out);
-                }
-                System.load(path.toString());
-            } finally {
-                Files.deleteIfExists(path);
-            }
-        } catch (ReflectiveOperationException | IOException ex) {
-            throw new ExceptionInInitializerError(ex);
-        }
+    static long syscall6(long n, long a, long b, long c, long d, long e, long f) throws Throwable {
+        var state = CALL_STATE.get();
+        long rc = (long) SYSCALL.invokeExact(state, n, a, b, c, d, e, f);
+        return rc == -1 ? -state.get(JAVA_INT, ERRNO) : rc;
     }
 
-    static native long syscall6(long n, long a, long b, long c, long d, long e, long f);
-    static byte getByte(long p) { return U.getByte(p); }
-    static short getShort(long p) { return U.getShort(p); }
-    static int getInt(long p) { return U.getInt(p); }
-    static long getLong(long p) { return U.getLong(p); }
-    static void putByte(long p, byte v) { U.putByte(p, v); }
-    static void putShort(long p, short v) { U.putShort(p, v); }
-    static void putInt(long p, int v) { U.putInt(p, v); }
-    static void putLong(long p, long v) { U.putLong(p, v); }
-    static int acquireInt(long p) { return U.getIntVolatile(null, p); }
-    static void releaseInt(long p, int v) { U.putOrderedInt(null, p, v); }
-    static void releaseShort(long p, short v) { U.storeFence(); U.putShort(p, v); }
+    private static final MemorySegment ALL = MemorySegment.NULL.reinterpret(Long.MAX_VALUE);
+    private static final VarHandle INT = JAVA_INT.varHandle();
+    private static final VarHandle SHORT = JAVA_SHORT.varHandle();
 
-    static void copyMemory(long src, long dst, int n) {
-        if (n < 0) throw new IllegalArgumentException();
-        if (src < dst && dst - src < n) {
-            for (int i = n - 1; i >= 0; i--) U.putByte(dst + i, U.getByte(src + i));
-        } else if (dst < src && src - dst < n) {
-            for (int i = 0; i < n; i++) U.putByte(dst + i, U.getByte(src + i));
-        } else U.copyMemory(src, dst, n);
-    }
+    static byte getByte(long p) { return ALL.get(JAVA_BYTE, p); }
+    static short getShort(long p) { return ALL.get(JAVA_SHORT_UNALIGNED, p); }
+    static int getInt(long p) { return ALL.get(JAVA_INT_UNALIGNED, p); }
+    static long getLong(long p) { return ALL.get(JAVA_LONG_UNALIGNED, p); }
+    static void putByte(long p, byte v) { ALL.set(JAVA_BYTE, p, v); }
+    static void putShort(long p, short v) { ALL.set(JAVA_SHORT_UNALIGNED, p, v); }
+    static void putInt(long p, int v) { ALL.set(JAVA_INT_UNALIGNED, p, v); }
+    static void putLong(long p, long v) { ALL.set(JAVA_LONG_UNALIGNED, p, v); }
+    static int acquireInt(long p) { return (int) INT.getAcquire(ALL, p); }
+    static void releaseInt(long p, int v) { INT.setRelease(ALL, p, v); }
+    static void releaseShort(long p, short v) { SHORT.setRelease(ALL, p, v); }
+
+    static void copyMemory(long src, long dst, int n) { MemorySegment.copy(ALL, src, ALL, dst, n); }
     static void copyToNative(byte[] src, int off, long dst, int n) {
-        Objects.checkFromIndexSize(off, n, src.length);
-        U.copyMemory(src, BASE + off, null, dst, n);
+        MemorySegment.copy(src, off, ALL, JAVA_BYTE, dst, n);
     }
     static void copyFromNative(long src, byte[] dst, int off, int n) {
-        Objects.checkFromIndexSize(off, n, dst.length);
-        U.copyMemory(null, src, dst, BASE + off, n);
+        MemorySegment.copy(ALL, JAVA_BYTE, src, dst, off, n);
     }
 }
