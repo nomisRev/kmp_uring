@@ -38,12 +38,14 @@ actual inline fun putLong(addr: Long, v: Long) { interpretPointed<LongVar>(nativ
 private const val C_COPY_MIN = 128
 
 actual fun copyMemory(src: Long, dst: Long, length: Int) {
+    require(length >= 0)
     if (length >= C_COPY_MIN || (dst > src && dst < src + length)) {
         if (length > 0) u_memmove(dst, src, length.toLong())
     } else for (i in 0 until length) putByte(dst + i, getByte(src + i))
 }
 
 actual fun copyToNative(src: ByteArray, srcOffset: Int, dst: Long, length: Int) {
+    require(length >= 0 && srcOffset >= 0 && srcOffset <= src.size - length)
     if (length < C_COPY_MIN) {
         for (i in 0 until length) putByte(dst + i, src[srcOffset + i])
         return
@@ -52,6 +54,7 @@ actual fun copyToNative(src: ByteArray, srcOffset: Int, dst: Long, length: Int) 
 }
 
 actual fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int) {
+    require(length >= 0 && dstOffset >= 0 && dstOffset <= dst.size - length)
     if (length < C_COPY_MIN) {
         for (i in 0 until length) dst[dstOffset + i] = getByte(src + i)
         return
@@ -81,3 +84,7 @@ private object ProactorOfThread {
 internal actual var currentProactor: Proactor?
     get() = ProactorOfThread.proactor
     set(value) { ProactorOfThread.proactor = value }
+
+internal actual fun acquireInt(addr: Long): Int = uring.sys.u_acquire(addr)
+internal actual fun releaseInt(addr: Long, v: Int) = uring.sys.u_release(addr, v)
+internal actual fun releaseShort(addr: Long, v: Short) = uring.sys.u_release_short(addr, v)

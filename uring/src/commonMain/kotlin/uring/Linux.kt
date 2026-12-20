@@ -2,11 +2,11 @@ package uring
 
 // Linux system calls by number, for arm64 (the generic table) and x86-64, and the constants they take.
 internal object Linux {
-    private inline fun nr(arm64: Int, x64: Int): Long = (if (isX64) x64 else arm64).toLong()
+    private fun nr(arm64: Int, x64: Int): Long = (if (isX64) x64 else arm64).toLong()
 
-    val SYS_IO_URING_SETUP = 425L
-    val SYS_IO_URING_ENTER = 426L
-    val SYS_IO_URING_REGISTER = 427L
+    const val SYS_IO_URING_SETUP = 425L
+    const val SYS_IO_URING_ENTER = 426L
+    const val SYS_IO_URING_REGISTER = 427L
     val SYS_SOCKET = nr(198, 41)
     val SYS_BIND = nr(200, 49)
     val SYS_LISTEN = nr(201, 50)
@@ -84,8 +84,9 @@ internal object Linux {
     /** A TCP listener on every IPv4 address, with SO_REUSEPORT so that each ring has one of its own. */
     fun listen(port: Int, backlog: Int): Int {
         val fd = check(syscall6(SYS_SOCKET, AF_INET, SOCK_STREAM or SOCK_CLOEXEC, 0), "socket").toInt()
-        val scratch = allocate(4096)
+        var scratch = 0L
         try {
+            scratch = allocate(4096)
             putInt(scratch, 1)
             for ([level, option] in listOf(SOL_SOCKET to SO_REUSEADDR, SOL_SOCKET to SO_REUSEPORT, IPPROTO_TCP to TCP_NODELAY)) {
                 check(syscall6(SYS_SETSOCKOPT, fd.toLong(), level, option, scratch, 4), "setsockopt")
@@ -97,8 +98,11 @@ internal object Linux {
             putLong(addr + 8, 0)
             check(syscall6(SYS_BIND, fd.toLong(), addr, 16), "bind to port $port")
             check(syscall6(SYS_LISTEN, fd.toLong(), backlog.toLong()), "listen")
+        } catch (failure: Throwable) {
+            close(fd)
+            throw failure
         } finally {
-            free(scratch, 4096)
+            if (scratch != 0L) free(scratch, 4096)
         }
         return fd
     }

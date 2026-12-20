@@ -5,9 +5,9 @@ import uring.getByte
 // An HTTP/1.1 request head (RFC 9112, 2-5), parsed in native memory where it lies. The request keeps offsets from
 // the head's address, so a head in a provided buffer is never copied.
 
-internal const val HEAD_INCOMPLETE = 0
+@PublishedApi internal const val HEAD_INCOMPLETE = 0
 internal const val BAD_REQUEST = -400
-internal const val HEADERS_TOO_LARGE = -431
+@PublishedApi internal const val HEADERS_TOO_LARGE = -431
 
 private const val CR: Byte = 13
 private const val LF: Byte = 10
@@ -39,7 +39,7 @@ private val KEEP_ALIVE = "keep-alive".encodeToByteArray()
 
 const val MAX_HEADERS = 64
 
-class HttpRequest internal constructor() {
+class HttpRequest @PublishedApi internal constructor() {
     /** Where the head lies; every offset below is from here. */
     var base: Long = 0
         internal set
@@ -148,6 +148,7 @@ class HttpRequest internal constructor() {
  * Parses the head at `[address, address + length)` into [request]: its length with the final CRLF, [HEAD_INCOMPLETE]
  * when it has not all arrived, or [BAD_REQUEST] / [HEADERS_TOO_LARGE].
  */
+@PublishedApi
 internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     request.base = address
     val end = address + length

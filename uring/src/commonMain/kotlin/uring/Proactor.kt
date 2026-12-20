@@ -1,11 +1,14 @@
 package uring
 
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Delay
@@ -25,7 +28,14 @@ class UringConfig(
     val recvBufferSize: Int = 8192,
     val writeBufferSize: Int = 16 * 1024,
     val backlog: Int = 4096,
-)
+) {
+    init {
+        require(port in 0..65535 && threads > 0 && backlog > 0)
+        require(ringEntries in 2..16384) // CQ is four times as large, capped at 65536
+        require(recvBuffers in 1..32768 && recvBuffers and (recvBuffers - 1) == 0)
+        require(recvBufferSize > 0 && writeBufferSize > 0)
+    }
+}
 
 /**
  * One thread, one ring, and the coroutine dispatcher of everything that runs on them.
@@ -53,7 +63,9 @@ class Proactor internal constructor(
     private val tasks = ArrayDeque<Runnable>()
     private val remote = AtomicReference<RemoteTask?>(null)
     private val sleeping = AtomicBoolean(false)
-    private val stopping = AtomicBoolean(false)
+    private val requested = AtomicInt(RUNNING)
+    internal val closing: Boolean get() = requested.load() != RUNNING
+    private var shutdown = RUNNING
 
     private val connections = ArrayList<TcpConnection?>()
     private val freeSlots = ArrayDeque<Int>()
@@ -64,54 +76,125 @@ class Proactor internal constructor(
     private val freeTimers = ArrayDeque<Int>()
     private var timespecs = 0L
 
-    private val scope = CoroutineScope(this + SupervisorJob())
+    private val supervisor = SupervisorJob()
+    // Uncaught launch exceptions would otherwise terminate Kotlin/Native.
+    private val scope = CoroutineScope(this + supervisor + CoroutineExceptionHandler { _, cause ->
+        cause.printStackTrace()
+    })
+    private var wakeArmed = false
+    private var accepting = false
+    private var active = 0
+    private val waking = AtomicBoolean(false)
+    private var wakeValue = 0L
+    private var failure: Throwable? = null
 
-    internal fun start() {
-        thread = startThread("uring-$index") { run() }
+    internal fun start(stopAll: () -> Unit) {
+        thread = startThread("uring-$index") {
+            try {
+                run()
+            } catch (cause: Throwable) {
+                failure = cause
+                stopAll()
+            }
+        }
     }
 
-    internal fun join() = thread?.join()
+    internal fun join(): Throwable? {
+        thread?.join()
+        return failure
+    }
 
-    internal fun stop() {
-        stopping.store(true)
-        wake()
+    internal fun shutdown(cancel: Boolean) {
+        if (cancel) requested.store(CANCELLING)
+        else if (!requested.compareAndSet(RUNNING, DRAINING)) return
+        if (sleeping.compareAndSet(true, false)) wake()
     }
 
     private fun run() {
         if (config.pin) Linux.pinToAllowedCpu(index)
         currentProactor = this
-        ring = Ring(config.ringEntries)
-        buffers = BufferRing(ring, group = 0, count = config.recvBuffers, size = config.recvBufferSize)
-        timespecs = Linux.allocate(MAX_TIMERS * 16L)
-        listener = Linux.listen(config.port, config.backlog)
-        wakeFd = Linux.check(syscall6(Linux.SYS_EVENTFD2, 0, Linux.SOCK_CLOEXEC), "eventfd").toInt()
-        wakeBuffer = Linux.allocate(4096)
-        armAccept()
-        armWake()
         try {
+            ring = Ring(config.ringEntries)
+            buffers = BufferRing(ring, group = 0, count = config.recvBuffers, size = config.recvBufferSize)
+            timespecs = Linux.allocate(MAX_TIMERS * 16L)
+            listener = Linux.listen(config.port, config.backlog)
+            wakeBuffer = Linux.allocate(4096)
+            wakeValue = wakeBuffer + 8
+            putLong(wakeValue, 1)
+            wakeFd = Linux.check(syscall6(Linux.SYS_EVENTFD2, 0, Linux.SOCK_CLOEXEC), "eventfd").toInt()
+            armAccept()
+            armWake()
             loop()
         } finally {
             currentProactor = null
-            Linux.close(listener)
-            ring.close()
+            sleeping.store(false)
+            while (!waking.compareAndSet(false, true)) { /* wait for eventfd write */ }
+            if (wakeFd >= 0) Linux.close(wakeFd)
+            wakeFd = -1
+            waking.store(false)
+            if (listener >= 0) Linux.close(listener)
+            if (::ring.isInitialized) ring.close()
+            for (addr in writeBuffers) Linux.free(addr, writeBufferSize.toLong())
+            for (c in connections) if (c != null) Linux.close(c.fd)
+            // A fatal enter failure can leave outstanding kernel references.
+            if (active == 0 && ::buffers.isInitialized) buffers.close()
+            if (timespecs != 0L) Linux.free(timespecs, MAX_TIMERS * 16L)
+            if (!wakeArmed && wakeBuffer != 0L) Linux.free(wakeBuffer, 4096)
+        }
+    }
+
+    private fun beginShutdown(next: Int) {
+        if (shutdown == RUNNING) {
+            if (accepting) {
+                val cancel = ring.prepare(Uring.OP_ASYNC_CANCEL, -1, userData(KIND_IGNORE, 0, 0))
+                putLong(cancel + 16, userData(KIND_ACCEPT, 0, 0))
+            }
+            // The last child can finish on a different dispatcher while the ring is asleep.
+            supervisor.invokeOnCompletion {
+                if (!onThread) dispatch(this, Runnable {})
+            }
+        }
+        shutdown = next
+        if (next == CANCELLING) supervisor.cancel()
+        else {
+            supervisor.complete()
+            for (connection in connections) connection?.drain()
         }
     }
 
     private fun loop() {
-        while (!stopping.load()) {
+        while (true) {
+            val next = requested.load()
+            if (next != shutdown) beginShutdown(next)
+            if (shutdown != RUNNING && !accepting && listener >= 0) {
+                Linux.close(listener)
+                listener = -1
+            }
             // Run what is queued now; what those tasks queue waits for the next turn, after the ring.
             var n = tasks.size
             while (n-- > 0) tasks.removeFirst().run()
             takeRemote()
-            if (starved.isNotEmpty()) {
+            buffers.publish()
+            if (starved.isNotEmpty() && buffers.available > 0) {
                 for (c in starved) if (!c.done) armRecv(c)
                 starved.clear()
             }
+            if (shutdown != RUNNING && !accepting && active == 0 && supervisor.isCompleted && tasks.isEmpty()) {
+                // Complete the eventfd read before unmapping its destination.
+                wake()
+                while (wakeArmed) {
+                    ring.enter(1)
+                    ring.drain { data, _, _ ->
+                        if (data == userData(KIND_WAKE, 0, 0)) wakeArmed = false
+                    }
+                }
+                return
+            }
             if (tasks.isEmpty()) {
                 sleeping.store(true)
-                if (remote.load() != null) {
+                if (remote.load() != null || requested.load() != shutdown) {
                     sleeping.store(false)
-                    takeRemote()
+                    continue
                 }
             }
             ring.enter(if (tasks.isEmpty()) 1 else 0)
@@ -129,32 +212,45 @@ class Proactor internal constructor(
             tasks.addLast(block)
             return
         }
+        val task = RemoteTask(block, null)
         while (true) {
             val head = remote.load()
-            if (remote.compareAndSet(head, RemoteTask(block, head))) break
+            task.next = head
+            if (remote.compareAndSet(head, task)) break
         }
         if (sleeping.compareAndSet(true, false)) wake()
     }
 
     private fun takeRemote() {
-        var head = remote.exchange(null) ?: return
-        // A stack: reverse it into arrival order.
-        val start = tasks.size
-        while (true) {
-            tasks.add(start, head.block)
-            head = head.next ?: break
+        if (remote.load() == null) return
+        var head = remote.exchange(null)
+        var ordered: RemoteTask? = null
+        while (head != null) {
+            val next = head.next
+            head.next = ordered
+            ordered = head
+            head = next
+        }
+        while (ordered != null) {
+            tasks.addLast(ordered.block)
+            ordered = ordered.next
         }
     }
 
-    // Eight bytes holding 1, written to the eventfd by any thread.
-    private val wakeValue: Long = Linux.allocate(4096).also { putLong(it, 1) }
-
     private fun wake() {
-        if (wakeFd >= 0) syscall6(Linux.SYS_WRITE, wakeFd.toLong(), wakeValue, 8)
+        while (!waking.compareAndSet(false, true)) { /* serialize with close */ }
+        try {
+            if (wakeFd >= 0) {
+                while (syscall6(Linux.SYS_WRITE, wakeFd.toLong(), wakeValue, 8) == -Linux.EINTR.toLong()) continue
+            }
+        } finally {
+            waking.store(false)
+        }
     }
 
     private fun armWake() {
         val sqe = ring.prepare(Uring.OP_READ, wakeFd, userData(KIND_WAKE, 0, 0))
+        wakeArmed = true
         putLong(sqe + 16, wakeBuffer)
         putInt(sqe + 24, 8)
     }
@@ -208,7 +304,8 @@ class Proactor internal constructor(
         if (timer.generation != generation) return
         timers[slot] = null
         freeTimers.addLast(slot)
-        if (res == -Linux.ETIME) {
+        if (res != -Linux.ECANCELED) {
+            check(res == -Linux.ETIME) { "io_uring timeout failed: $res" }
             timer.continuation?.resume(Unit)
             timer.block?.let { tasks.addLast(it) }
         }
@@ -217,8 +314,11 @@ class Proactor internal constructor(
     // --- TCP --------------------------------------------------------------------------------------------------
 
     private fun armAccept() {
+        if (closing) return
         val sqe = ring.prepare(Uring.OP_ACCEPT, listener, userData(KIND_ACCEPT, 0, 0))
         putShort(sqe + 2, Uring.ACCEPT_MULTISHOT)
+        putInt(sqe + 28, Linux.SOCK_CLOEXEC.toInt())
+        accepting = true
     }
 
     internal fun armRecv(c: TcpConnection) {
@@ -233,6 +333,7 @@ class Proactor internal constructor(
         val sqe = ring.prepare(Uring.OP_SEND, c.fd, userData(KIND_SEND, c.slot, c.generation))
         putLong(sqe + 16, address)
         putInt(sqe + 24, length)
+        putInt(sqe + 28, 0x4000) // MSG_NOSIGNAL
     }
 
     internal fun takeWriteBuffer(): Long = writeBuffers.removeFirstOrNull() ?: Linux.allocate(config.writeBufferSize.toLong())
@@ -246,27 +347,23 @@ class Proactor internal constructor(
 
     private fun accepted(fd: Int) {
         val slot = freeSlots.removeFirstOrNull() ?: connections.size.also { connections.add(null) }
-        val c = TcpConnection(this, fd, slot, ++connectionGeneration and 0x7FFFFFFF)
+        val c = TcpConnection(this, fd, slot, ++connectionGeneration and 0x7FFFFFFF, scope.coroutineContext)
         connections[slot] = c
+        active++
         armRecv(c)
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                handler(c)
-            } finally {
-                c.finish()
-            }
-        }
+        c.job.start(CoroutineStart.UNDISPATCHED, c, handler)
     }
 
     private var connectionGeneration = 0
 
-    /** The handler is done: stop receiving, and free the connection once its recv has ended. */
+    /** The handler is done: stop receiving, and free the connection after both terminal CQEs. */
     internal fun finished(c: TcpConnection) {
-        if (c.recvArmed) syscall6(Linux.SYS_SHUTDOWN, c.fd.toLong(), Linux.SHUT_RDWR)
+        if (c.recvArmed || c.sending) c.abort()
         else release(c)
     }
 
     private fun release(c: TcpConnection) {
+        active--
         c.releaseBuffers()
         Linux.close(c.fd)
         connections[c.slot] = null
@@ -279,34 +376,65 @@ class Proactor internal constructor(
         val generation = userData.toInt()
         when (kind) {
             KIND_ACCEPT -> {
-                if (res >= 0) accepted(res)
-                if (flags and Uring.CQE_F_MORE == 0) armAccept()
+                accepting = flags and Uring.CQE_F_MORE != 0
+                if (res >= 0) {
+                    if (closing) Linux.close(res) else accepted(res)
+                }
+                if (!accepting && !closing) {
+                    if (res >= 0) armAccept()
+                    else scope.launch {
+                        kotlinx.coroutines.delay(10.milliseconds)
+                        armAccept()
+                    }
+                }
             }
             KIND_RECV -> {
                 val c = connections.getOrNull(slot)?.takeIf { it.generation == generation }
-                if (c == null) {
-                    if (flags and Uring.CQE_F_BUFFER != 0) buffers.recycle(flags ushr Uring.CQE_BUFFER_SHIFT)
+                val selected = flags and Uring.CQE_F_BUFFER != 0
+                val id = flags ushr Uring.CQE_BUFFER_SHIFT
+                if (selected) {
+                    buffers.selected()
+                    if (c == null || c.done || res <= 0) buffers.recycle(id)
+                }
+                if (c == null) return
+                val more = flags and Uring.CQE_F_MORE != 0
+                c.recvArmed = more
+                if (c.done) {
+                    if (!more && !c.sending) release(c)
                     return
                 }
-                val more = flags and Uring.CQE_F_MORE != 0
-                if (!more) c.recvArmed = false
-                when {
-                    res > 0 -> c.received(flags ushr Uring.CQE_BUFFER_SHIFT, res)
-                    res == -Linux.ENOBUFS -> if (!c.done) starved.add(c)
-                    else -> c.endOfInput()
+                if (res > 0) {
+                    check(selected && res <= buffers.size)
+                    c.received(id, res)
                 }
-                if (!more && c.done) release(c)
+                // A successful CQE without MORE ends the operation, not the stream.
+                if (!more) when {
+                    res == -Linux.ENOBUFS -> starved.add(c)
+                    res > 0 || res == -Linux.EAGAIN || res == -Linux.EINTR -> armRecv(c)
+                    else -> c.endOfInput(res)
+                }
             }
-            KIND_SEND -> connections.getOrNull(slot)?.takeIf { it.generation == generation }?.sent(res)
+            KIND_SEND -> {
+                val c = connections.getOrNull(slot)?.takeIf { it.generation == generation } ?: return
+                c.sent(res)
+                if (c.done && !c.recvArmed && !c.sending) release(c)
+            }
             KIND_TIMER -> timerFired(slot, generation, res)
-            KIND_WAKE -> armWake()
+            KIND_WAKE -> {
+                check(res == 8) { "eventfd read failed: $res" }
+                armWake()
+            }
             KIND_IGNORE -> {}
         }
     }
 
-    private class RemoteTask(val block: Runnable, val next: RemoteTask?)
+    private class RemoteTask(val block: Runnable, var next: RemoteTask?)
 
     internal companion object {
+        private const val RUNNING = 0
+        private const val DRAINING = 1
+        private const val CANCELLING = 2
+
         const val KIND_ACCEPT = 1
         const val KIND_RECV = 2
         const val KIND_SEND = 3
@@ -324,9 +452,25 @@ class Proactor internal constructor(
 class Server(private val config: UringConfig, handler: suspend (TcpConnection) -> Unit) {
     private val proactors = List(config.threads) { Proactor(it, config, handler) }
 
-    fun start(): Server = apply { proactors.forEach { it.start() } }
+    private val started = AtomicBoolean(false)
 
-    fun join() = proactors.forEach { it.join() }
+    fun start(): Server = apply {
+        check(started.compareAndSet(false, true))
+        proactors.forEach { it.start(::stop) }
+    }
 
-    fun stop() = proactors.forEach { it.stop() }
+    /** Blocks the calling thread until handlers, their children and ring cleanup finish. Call outside the proactors. */
+    fun join() {
+        var failure: Throwable? = null
+        for (proactor in proactors) proactor.join()?.let { failure = it }
+        failure?.let { throw it }
+    }
+
+    /** Stop accepting connections and let existing handlers finish. [cancel] can interrupt a drain. */
+    fun complete() = proactors.forEach { it.shutdown(cancel = false) }
+
+    /** Stop accepting connections and request cooperative cancellation of existing handlers. */
+    fun cancel() = proactors.forEach { it.shutdown(cancel = true) }
+
+    fun stop() = cancel()
 }

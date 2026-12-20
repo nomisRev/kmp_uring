@@ -46,8 +46,10 @@ spans two receives. Responses go straight into the connection's native write buf
 digits, with no String in between. `scripts/edge.sh` checks split heads, refused heads (bare LF, obs-fold, a space in
 a field name, HTTP/2.0, a head over 8 KiB), `Connection: close` and HTTP/1.0.
 
-Not built: request bodies (refused with 400), chunked responses, TLS, a client, graceful shutdown, and a cancelled
-`flush` while its send is in flight.
+Use `Server.complete()` to drain active HTTP handlers or `Server.cancel()` to request cancellation.
+Call `join()` outside the proactors to wait for finalizers and I/O cleanup. See the
+[core lifecycle and performance notes](uring/README.md) for TCP handlers and cancelled sends.
+Request bodies (refused with 400), chunked responses, TLS and a client remain unimplemented.
 
 ## Running
 

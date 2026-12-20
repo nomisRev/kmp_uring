@@ -8,8 +8,11 @@ internal expect fun syscall6(n: Long, a: Long = 0, b: Long = 0, c: Long = 0, d: 
 
 internal expect val isX64: Boolean
 
-// Native memory by address: plain loads and stores. The ring indices need no fences with SINGLE_ISSUER and
-// DEFER_TASKRUN and no SQPOLL: the kernel touches the rings only inside this thread's own io_uring_enter.
+// Aligned kernel-shared indices. Payload accesses below may be unaligned.
+internal expect fun acquireInt(addr: Long): Int
+internal expect fun releaseInt(addr: Long, v: Int)
+internal expect fun releaseShort(addr: Long, v: Short)
+
 expect fun getByte(addr: Long): Byte
 expect fun putByte(addr: Long, v: Byte)
 expect fun getShort(addr: Long): Short

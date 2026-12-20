@@ -1,7 +1,12 @@
 package uring
 
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.intrinsics.intercepted
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -11,14 +16,16 @@ import kotlinx.coroutines.suspendCancellableCoroutine
  * Reading: [receive] waits for a chunk the kernel wrote into one of the proactor's provided buffers; [chunkAddress]
  * and [chunkLength] show it where it lies, and [release] hands the buffer back. Nothing is copied on the way.
  *
- * Writing: [write] stages bytes in the connection's native write buffer, and [flush] sends them in one SEND.
+ * Writing: [write] stages bytes in the native write buffer. [flush] retries partial sends.
  */
 class TcpConnection internal constructor(
     private val proactor: Proactor,
     internal val fd: Int,
     internal val slot: Int,
     internal val generation: Int,
+    parent: CoroutineContext,
 ) {
+    internal val job = ConnectionCoroutine(parent, proactor, this)
     internal var recvArmed = false
     internal var done = false
 
@@ -28,30 +35,128 @@ class TcpConnection internal constructor(
     private var head = 0
     private var count = 0
     private var eof = false
+    private var readError = 0
+    // A null reader/writer during an active operation means the connection Job owns
+    // the wait. Keep the operation flags until reader cleanup or the terminal send CQE.
+    private var reading = false
     private var reader: CancellableContinuation<Unit>? = null
+    private var stopReaderOnShutdown = false
 
     private var out = 0L
     private var outCapacity = 0
     private var outLength = 0
+    private var reserved = 0
     private var outSent = 0
+    private var flushing = false
+    private var writeFailed = false
+    internal var sending = false
+        private set
     private var writer: CancellableContinuation<Unit>? = null
 
     /** Waits for input: true with a chunk at [chunkAddress], false once the peer has closed and all is read. */
-    suspend fun receive(): Boolean {
+    suspend inline fun receive(): Boolean = receive(stopOnShutdown = false)
+
+    /** With [stopOnShutdown], a wait for the next request also ends on [Server.complete]. */
+    suspend inline fun receive(stopOnShutdown: Boolean): Boolean {
+        if (needsInput()) {
+            if (stopOnShutdown && isClosing) return false
+            try {
+                awaitIo(write = false, stopOnShutdown)
+            } finally {
+                clearReader()
+            }
+        }
+        if (stopOnShutdown && isClosing) return false
+        return inputReady()
+    }
+
+    /** The server has requested shutdown. Finish the current request before returning from the handler. */
+    val isClosing: Boolean get() = proactor.closing
+
+    @PublishedApi
+    internal fun inputReady(): Boolean {
         if (count > 0) return true
-        if (eof) return false
-        suspendCancellableCoroutine { reader = it }
-        return count > 0
+        if (readError != 0) throw UringException("recv failed: errno $readError")
+        return false
+    }
+
+    @PublishedApi
+    internal fun needsInput(): Boolean {
+        checkOwner()
+        check(!done && !reading) { "receive requires one active reader" }
+        return count == 0 && !eof
+    }
+
+    // The proactor never drains completions or runs cancellation callbacks inline
+    // while registering a wait. Keep the intrinsic in the caller's state machine.
+    @PublishedApi
+    internal suspend inline fun awaitIo(write: Boolean, stopOnShutdown: Boolean) {
+        if (usesConnectionJob(coroutineContext)) {
+            suspendCoroutineUninterceptedOrReturn<Unit> {
+                park(it.intercepted(), write, stopOnShutdown)
+                COROUTINE_SUSPENDED
+            }
+            checkActive()
+        } else {
+            suspendCancellableCoroutine<Unit> { register(it, write, stopOnShutdown) }
+        }
+    }
+
+    @PublishedApi
+    internal fun usesConnectionJob(context: CoroutineContext): Boolean = context === job.context
+
+    @PublishedApi
+    internal fun checkActive() = job.checkActive()
+
+    @PublishedApi
+    internal fun park(continuation: Continuation<Unit>, write: Boolean, stopOnShutdown: Boolean) {
+        checkActive()
+        register(null, write, stopOnShutdown)
+        job.park(continuation)
+    }
+
+    @PublishedApi
+    internal fun register(continuation: CancellableContinuation<Unit>?, write: Boolean, stopOnShutdown: Boolean) {
+        if (write) {
+            if (continuation?.isActive == false) return
+            proactor.send(this, out, outLength)
+            writer = continuation
+            sending = true
+        } else {
+            stopReaderOnShutdown = stopOnShutdown
+            reader = continuation
+            reading = true
+        }
+    }
+
+    internal fun drain() {
+        if (stopReaderOnShutdown) wakeReader()
+    }
+
+    @PublishedApi
+    internal fun clearReader() {
+        reading = false
+        reader = null
     }
 
     /** Chunks are queued that no [release] has handed back yet. */
     val hasMoreInput: Boolean get() = count > 0
 
-    val chunkAddress: Long get() = proactor.buffers.address(ids[head])
-    val chunkLength: Int get() = lengths[head]
+    val chunkAddress: Long get() {
+        checkOwner()
+        check(count > 0)
+        return proactor.buffers.address(ids[head])
+    }
+    val chunkLength: Int get() {
+        checkOwner()
+        check(count > 0)
+        return lengths[head]
+    }
 
     /** Hands the current chunk's buffer back to the kernel; its bytes must not be read after. */
     fun release() {
+        checkOwner()
+        check(count > 0)
         proactor.buffers.recycle(ids[head])
         head = (head + 1) and (ids.size - 1)
         count--
@@ -66,15 +171,17 @@ class TcpConnection internal constructor(
         wakeReader()
     }
 
-    internal fun endOfInput() {
+    internal fun endOfInput(result: Int) {
+        readError = -result
         eof = true
         wakeReader()
     }
 
     private fun wakeReader() {
-        val r = reader ?: return
-        reader = null
-        r.resume(Unit)
+        if (!reading) return
+        val r = reader
+        if (r == null) job.wake(Result.success(Unit))
+        else if (r.isActive) r.resume(Unit)
     }
 
     private fun grow() {
@@ -93,66 +200,109 @@ class TcpConnection internal constructor(
 
     /** Room for [n] more bytes: the address to write them at, then [commit]. */
     fun reserve(n: Int): Long {
+        checkOwner()
+        check(!done && !flushing && !writeFailed) { "output closed or flush in progress" }
+        require(n >= 0 && n <= Int.MAX_VALUE - outLength)
         if (out == 0L) {
             out = proactor.takeWriteBuffer()
             outCapacity = proactor.writeBufferSize
         }
         if (outLength + n > outCapacity) {
-            var capacity = outCapacity * 2
-            while (capacity < outLength + n) capacity *= 2
+            val capacity = maxOf(outCapacity * 2L, (outLength + n).toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val bigger = Linux.allocate(capacity.toLong())
             copyMemory(out, bigger, outLength)
             proactor.giveWriteBuffer(out, outCapacity)
             out = bigger
             outCapacity = capacity
         }
+        reserved = n
         return out + outLength
     }
 
     fun commit(n: Int) {
+        checkOwner()
+        check(!done)
+        require(n in 0..reserved)
+        reserved = 0
         outLength += n
     }
 
     fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset) {
+        require(offset >= 0 && length >= 0 && offset <= bytes.size - length)
         copyToNative(bytes, offset, reserve(length), length)
+        reserved = 0
         outLength += length
     }
 
     val pendingOutput: Int get() = outLength
 
-    /** Sends what is staged, and returns once the kernel has taken all of it. */
-    suspend fun flush() {
-        if (outLength == 0) return
+    /** A cancelled flush aborts the socket. A prefix may already have reached the peer. */
+    suspend inline fun flush() {
+        if (beginFlush()) {
+            try {
+                awaitIo(write = true, stopOnShutdown = false)
+                endFlush()
+            } catch (failure: Throwable) {
+                failFlush()
+                throw failure
+            }
+        }
+    }
+
+    @PublishedApi
+    internal fun beginFlush(): Boolean {
+        checkOwner()
+        check(!done && !flushing && !writeFailed)
+        reserved = 0
         outSent = 0
-        proactor.send(this, out, outLength)
-        suspendCancellableCoroutine { writer = it }
-        outLength = 0
+        flushing = outLength != 0
+        return flushing
+    }
+
+    @PublishedApi
+    internal fun endFlush() { flushing = false }
+
+    @PublishedApi
+    internal fun failFlush() {
+        writeFailed = true
+        if (!done) abort()
     }
 
     internal fun sent(res: Int) {
-        val w = writer ?: return
-        if (res < 0) {
-            writer = null
-            w.resumeWithException(UringException("send failed: errno ${-res}"))
+        check(sending)
+        val w = writer
+        val active = w?.isActive ?: job.isActive
+        if (res > 0) outSent += res
+        if (res > 0 && outSent < outLength && active && !done) {
+            proactor.send(this, out + outSent, outLength - outSent)
             return
         }
-        outSent += res
-        if (outSent < outLength) proactor.send(this, out + outSent, outLength - outSent)
-        else {
-            writer = null
-            w.resume(Unit)
-        }
+        sending = false
+        writer = null
+        outLength = 0
+        if (res <= 0 || !active) writeFailed = true
+        if (!active) return
+        val result = if (res > 0) Result.success(Unit) else Result.failure(UringException("send failed: result $res"))
+        if (w == null) job.wake(result) else w.resumeWith(result)
+    }
+
+    private fun checkOwner() {
+        check(currentProactor === proactor) { "TCP operations must run on the owning proactor" }
+    }
+
+    internal fun abort() {
+        syscall6(Linux.SYS_SHUTDOWN, fd.toLong(), Linux.SHUT_RDWR)
     }
 
     // --- Lifecycle --------------------------------------------------------------------------------------------
 
     internal fun finish() {
         done = true
+        while (count > 0) release()
         proactor.finished(this)
     }
 
     internal fun releaseBuffers() {
-        while (count > 0) release()
         if (out != 0L) {
             proactor.giveWriteBuffer(out, outCapacity)
             out = 0

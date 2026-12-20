@@ -7,36 +7,42 @@ import uring.copyToNative
 import uring.putByte
 
 /** A response written straight into the connection's native write buffer. */
-class HttpResponse internal constructor(private val connection: TcpConnection) {
-    internal var written = false
+class HttpResponse @PublishedApi internal constructor(private val connection: TcpConnection) {
+    @PublishedApi internal var written = false
 
     /** Writes the whole response: status line, Content-Type when given, Content-Length and [body]. */
     fun respond(status: Int, contentType: ByteArray?, body: ByteArray) {
-        written = true
         val line = statusLine(status)
-        connection.write(line)
-        if (contentType != null) {
-            connection.write(CONTENT_TYPE)
-            connection.write(contentType)
-            connection.write(CRLF)
-        }
-        connection.write(CONTENT_LENGTH)
-        writeDecimal(body.size)
-        connection.write(CRLFCRLF)
-        if (body.isNotEmpty()) connection.write(body)
-    }
-
-    private fun writeDecimal(value: Int) {
         var digits = 1
-        var v = value
+        var v = body.size
         while (v >= 10) { v /= 10; digits++ }
-        val at = connection.reserve(digits)
-        v = value
+
+        // Reserve once for the whole response. Sum in Long before writing through raw addresses.
+        val typeLength = if (contentType == null) 0L else CONTENT_TYPE.size.toLong() + contentType.size + CRLF.size
+        val length = line.size + typeLength + CONTENT_LENGTH.size + digits + CRLFCRLF.size + body.size
+        require(length <= Int.MAX_VALUE)
+        var at = connection.reserve(length.toInt())
+        at = copy(line, at)
+        if (contentType != null) {
+            at = copy(CONTENT_TYPE, at)
+            at = copy(contentType, at)
+            at = copy(CRLF, at)
+        }
+        at = copy(CONTENT_LENGTH, at)
+        v = body.size
         for (i in digits - 1 downTo 0) {
             putByte(at + i, ('0'.code + v % 10).toByte())
             v /= 10
         }
-        connection.commit(digits)
+        at = copy(CRLFCRLF, at + digits)
+        if (body.isNotEmpty()) copyToNative(body, 0, at, body.size)
+        connection.commit(length.toInt())
+        written = true
+    }
+
+    private fun copy(bytes: ByteArray, at: Long): Long {
+        copyToNative(bytes, 0, at, bytes.size)
+        return at + bytes.size
     }
 
     private companion object {
@@ -59,10 +65,10 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
     }
 }
 
-private const val MAX_HEAD = 8192
-private const val FLUSH_AT = 64 * 1024
-private val BAD_REQUEST_RESPONSE = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
-private val TOO_LARGE_RESPONSE =
+@PublishedApi internal const val MAX_HEAD = 8192
+@PublishedApi internal const val FLUSH_AT = 64 * 1024
+@PublishedApi internal val BAD_REQUEST_RESPONSE = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
+@PublishedApi internal val TOO_LARGE_RESPONSE =
     "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
 
 /**
@@ -71,15 +77,16 @@ private val TOO_LARGE_RESPONSE =
  * A head is parsed where it lies in the provided buffer, and that buffer goes back to the kernel once every head in
  * it is answered. Only a head split across two receives is copied, into a carry buffer, to be parsed whole. Pipelined
  * requests are answered in order and flushed together once no more input is queued. A request with a body is refused:
- * this prototype reads none.
+ * this prototype reads none. During graceful shutdown, finish the active handler and flush its response
+ * along with any batched responses. Do not start another handler from the same pipeline.
  */
-suspend fun TcpConnection.serveHttp(handler: suspend (HttpRequest, HttpResponse) -> Unit) {
+suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpRequest, HttpResponse) -> Unit) {
     val request = HttpRequest()
     val response = HttpResponse(this)
     var carry = 0L
     var carryLength = 0
     try {
-        while (receive()) {
+        requests@ while (receive(stopOnShutdown = true)) {
             var address = chunkAddress
             var length = chunkLength
             val inCarry = carryLength > 0
@@ -93,6 +100,7 @@ suspend fun TcpConnection.serveHttp(handler: suspend (HttpRequest, HttpResponse)
             }
             var position = 0
             while (position < length) {
+                if (isClosing) break@requests
                 val n = parseHead(address + position, length - position, request)
                 if (n == HEAD_INCOMPLETE) break
                 if (n < 0) return refuse(if (n == HEADERS_TOO_LARGE) TOO_LARGE_RESPONSE else BAD_REQUEST_RESPONSE)
@@ -101,10 +109,7 @@ suspend fun TcpConnection.serveHttp(handler: suspend (HttpRequest, HttpResponse)
                 handler(request, response)
                 if (!response.written) response.respond(500, null, EMPTY)
                 position += n
-                if (!request.keepAlive) {
-                    flush()
-                    return
-                }
+                if (!request.keepAlive) break@requests
             }
             val rest = length - position
             if (rest > 0) {
@@ -116,14 +121,16 @@ suspend fun TcpConnection.serveHttp(handler: suspend (HttpRequest, HttpResponse)
             if (!inCarry) release()
             if (pendingOutput > 0 && (!hasMoreInput || pendingOutput >= FLUSH_AT)) flush()
         }
+        // A drain can skip the next queued chunk after a batched response.
+        if (pendingOutput > 0) flush()
     } finally {
         if (carry != 0L) NativeMemory.free(carry, MAX_HEAD.toLong())
     }
 }
 
-private val EMPTY = ByteArray(0)
+@PublishedApi internal val EMPTY = ByteArray(0)
 
-private suspend fun TcpConnection.refuse(response: ByteArray) {
+@PublishedApi internal suspend fun TcpConnection.refuse(response: ByteArray) {
     write(response)
     flush()
 }

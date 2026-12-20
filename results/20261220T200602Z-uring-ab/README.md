@@ -1,0 +1,1 @@
+Incomplete pilot. The runner stopped on logged TCP resets. The timed fixed-rate client reported two baseline errors without recording their type. The [full rerun](../20261220T200738Z-uring-ab/summary.md) uses a fixed request count and records server exceptions separately.

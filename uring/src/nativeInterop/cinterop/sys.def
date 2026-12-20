@@ -14,3 +14,7 @@ static inline long u_syscall6(long n, long a, long b, long c, long d, long e, lo
 static inline void u_memmove(long dst, long src, long n) {
     memmove((void *) dst, (const void *) src, (size_t) n);
 }
+
+static inline int u_acquire(long addr) { return __atomic_load_n((int *)addr, __ATOMIC_ACQUIRE); }
+static inline void u_release(long addr, int v) { __atomic_store_n((int *)addr, v, __ATOMIC_RELEASE); }
+static inline void u_release_short(long addr, short v) { __atomic_store_n((short *)addr, v, __ATOMIC_RELEASE); }

@@ -2,7 +2,7 @@ plugins { kotlin("multiplatform") }
 
 // HTTP/1.1 on the uring core: request heads parsed where the kernel wrote them.
 kotlin {
-    jvm()
+    jvm { compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
     jvmToolchain(25)
     linuxX64()
     linuxArm64()
@@ -10,3 +10,5 @@ kotlin {
         commonMain.dependencies { api(project(":uring")) }
     }
 }
+
+tasks.withType<JavaCompile>().configureEach { options.release.set(17) }
