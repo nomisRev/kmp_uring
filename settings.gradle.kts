@@ -13,4 +13,4 @@ includeBuild("vendor/kron") {
     }
 }
 
-include("kronos-app", "netty-app", "wasm-app", "uring", "uring-http", "uring-app")
+include("kronos-app", "netty-app", "wasm-app", "uring", "uring-http", "uring-app", "uring-example")
