@@ -2,6 +2,7 @@ package bench
 
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import uring.Server
 import uring.UringConfig
@@ -58,5 +59,5 @@ fun main() {
         }
     }.start()
     println("uring: $threads proactors on :${config.port}")
-    server.join()
+    runBlocking { server.join() }
 }

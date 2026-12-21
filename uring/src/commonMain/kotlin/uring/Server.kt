@@ -136,7 +136,7 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
             cancel()
             throw interrupted
         }
-        if (proactors.any { it.failure != null }) join()
+        if (proactors.any { it.failure != null }) runBlocking { join() }
     }
 
     // The kernel takes a ring down after its process has ended, and the listener with it. So a server that is started
@@ -153,10 +153,14 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
         }
     }
 
-    /** Blocks the calling thread until handlers, their children and ring cleanup finish. Call outside the proactors. */
-    fun join() {
+    /**
+     * Waits until the server is STOPPED, and throws what a proactor failed with. It asks for nothing: a caller that is
+     * cancelled stops waiting, and the server runs on. Call it outside the handlers, which it waits for.
+     */
+    suspend fun join() {
         check(started.load()) { "the server was not started" }
-        runBlocking { awaitStopped() }
+        check(currentProactor == null) { "a handler cannot wait for its own server to stop" }
+        awaitStopped()
         throwFailure()
     }
 
@@ -166,7 +170,8 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
      * is left for a cancelled handler to end in, and the answer is false even for one that ends at once.
      *
      * Returns false when a handler still runs at [timeout], which takes one that blocks or refuses cancellation. The
-     * server then goes on stopping, and another [stop] or [join] waits for it. Throws what a proactor failed with.
+     * server then goes on stopping, and another [stop] or [join] waits for it. Its thread keeps a JVM alive, so a process
+     * that does not want to wait has to exit explicitly. Throws what a proactor failed with.
      * A caller that is cancelled while it waits cancels the handlers. Call it outside the handlers: it waits for them.
      */
     suspend fun stop(gracePeriod: Duration = 5.seconds, timeout: Duration = gracePeriod + 5.seconds): Boolean {

@@ -10,12 +10,22 @@ import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.LongVar
 import kotlinx.cinterop.ShortVar
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
 import kotlinx.cinterop.interpretPointed
+import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.nativeNullPtr
 import kotlinx.cinterop.plus
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
+import platform.posix.SIGINT
+import platform.posix.SIGTERM
+import platform.posix.SIG_BLOCK
+import platform.posix.pthread_sigmask
+import platform.posix.sigaddset
+import platform.posix.sigemptyset
+import platform.posix.sigset_t
 import uring.sys.u_memmove
 import uring.sys.u_syscall6
 
@@ -64,8 +74,21 @@ actual fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int
 @OptIn(ObsoleteWorkersApi::class)
 internal actual fun startThread(name: String, block: () -> Unit) {
     val worker = Worker.start(name = name)
-    val _ = worker.execute(TransferMode.SAFE, { block }) { it() }
+    val _ = worker.execute(TransferMode.SAFE, { block }) {
+        blockShutdownSignals()
+        it()
+    }
     val _ = worker.requestTermination() // once the block has returned
+}
+
+// A signal is handled on any thread that does not block it, and its handler can stay for the whole of a shutdown, as
+// that of Arrow's SuspendApp does. On a ring's thread that would hold up the connections the shutdown waits for.
+private fun blockShutdownSignals() = memScoped {
+    val signals = alloc<sigset_t>()
+    sigemptyset(signals.ptr)
+    sigaddset(signals.ptr, SIGINT)
+    sigaddset(signals.ptr, SIGTERM)
+    check(pthread_sigmask(SIG_BLOCK, signals.ptr, null) == 0) { "pthread_sigmask failed" }
 }
 
 @kotlin.native.concurrent.ThreadLocal

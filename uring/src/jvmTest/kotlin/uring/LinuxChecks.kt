@@ -72,7 +72,7 @@ fun main() {
         for (threads in 1..2) {
             val server = Server(UringConfig(port = occupied.localPort, threads = threads, recvBuffers = 2)) {}
             check(runCatching { server.start() }.exceptionOrNull() is PortTakenException)
-            server.join() // nothing is left running
+            runBlocking { server.join() } // nothing is left running
         }
     }
     starting()
@@ -149,7 +149,7 @@ fun main() {
                 connect().use {
                     check(waiting.await(5, TimeUnit.SECONDS))
                     server.cancel()
-                    server.join()
+                    runBlocking { server.join() }
                 }
             }
         } finally {
@@ -205,7 +205,7 @@ fun main() {
                 check(finalized.get() == 1)
                 if (escalate) server.cancel() else release.complete(Unit)
                 server.complete()
-                server.join()
+                runBlocking { server.join() }
                 check(finalized.get() == 3)
                 check(active.getInputStream().read() == if (escalate) -1 else 42)
             }
@@ -232,7 +232,7 @@ fun main() {
         connect().use {
             check(cancelled.await(5, TimeUnit.SECONDS))
             server.complete()
-            server.join()
+            runBlocking { server.join() }
         }
     }
 
@@ -257,7 +257,7 @@ fun main() {
             job.get().cancel()
             check(cancelled.await(5, TimeUnit.SECONDS))
             server.complete()
-            server.join()
+            runBlocking { server.join() }
         }
     }
 
@@ -303,14 +303,14 @@ fun main() {
             // The one that blocks had queued its send: a cancelled flush may still reach the peer.
             if (case == "waits") check(socket.getInputStream().read() == -1)
         }
-        server.join()
+        runBlocking { server.join() }
         check(runCatching { connectOnce(port) }.exceptionOrNull() is ConnectException)
     }
     runBlocking {
         val server = Server(config) {}
         check(server.stop())
         check(server.stop(1.seconds, 1.seconds)) // again
-        server.join()
+        runBlocking { server.join() }
         check(runCatching { server.start() }.isFailure)
     }
     graceIsAllThereIs()
@@ -350,7 +350,7 @@ fun main() {
             check(entered.await(5, TimeUnit.SECONDS))
             if (fails) {
                 (dispatcher.get() as Proactor).post { error("broken") }
-                check(runCatching { server.join() }.exceptionOrNull()?.message == "broken")
+                check(runCatching { runBlocking { server.join() } }.exceptionOrNull()?.message == "broken")
                 check(runCatching { runBlocking { server.stop() } }.exceptionOrNull()?.message == "broken")
             } else runBlocking { check(server.stop()) }
             check(ended.await(5, TimeUnit.SECONDS))
@@ -531,7 +531,7 @@ private fun failsUnderNonCancellable() {
             check(entered.await(5, TimeUnit.SECONDS))
             Thread.sleep(50)
             proactor.get().post { error("broken") }
-            check(runCatching { server.join() }.exceptionOrNull()?.message == "broken")
+            check(runCatching { runBlocking { server.join() } }.exceptionOrNull()?.message == "broken")
             check(ended.await(5, TimeUnit.SECONDS)) { "write $write" }
         }
     }

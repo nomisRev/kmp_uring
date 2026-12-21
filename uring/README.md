@@ -58,7 +58,7 @@ fat JAR sets the equivalent manifest attribute.
 * `Server.cancel()` requests cooperative cancellation, including during a drain.
   Use `withContext(NonCancellable)` for suspending cleanup
   in a cancelled handler's `finally` block.
-* After either operation call `Server.stop()` or the blocking `Server.join()`. They wait until
+* After either operation call `Server.stop()` or `Server.join()`. Both suspend until
   handlers, attached children, and ring cleanup finish. Detached work is outside
   this guarantee. A fatal ring error is reported by both and may prevent cleanup.
   Mappings still in use by the kernel are then retained until process exit.
