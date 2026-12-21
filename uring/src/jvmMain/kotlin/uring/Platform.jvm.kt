@@ -28,12 +28,7 @@ actual fun copyToNative(src: ByteArray, srcOffset: Int, dst: Long, length: Int) 
 actual fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int) =
     Backend.copyFromNative(src, dst, dstOffset, length)
 
-internal actual fun startThread(name: String, block: () -> Unit): ThreadHandle =
-    ThreadHandle(Thread(block, name).apply { start() })
-
-internal actual class ThreadHandle(private val thread: Thread) {
-    actual fun join() = thread.join()
-}
+internal actual fun startThread(name: String, block: () -> Unit) = Thread(block, name).start()
 
 private val proactorOfThread = ThreadLocal<Proactor?>()
 

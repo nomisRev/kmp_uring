@@ -12,3 +12,8 @@ kotlin {
 }
 
 tasks.withType<JavaCompile>().configureEach { options.release.set(22) }
+
+tasks.register<Jar>("linuxChecksJar") {
+    archiveClassifier.set("linux-checks")
+    from(kotlin.targets.getByName("jvm").compilations.getByName("test").output.allOutputs)
+}

@@ -56,7 +56,7 @@ class TcpConnection internal constructor(
     /** Waits for input: true with a chunk at [chunkAddress], false once the peer has closed and all is read. */
     suspend inline fun receive(): Boolean = receive(stopOnShutdown = false)
 
-    /** With [stopOnShutdown], a wait for the next request also ends on [Server.complete]. */
+    /** With [stopOnShutdown], a wait for the next request also ends on [Server.complete]. What has arrived is still read. */
     suspend inline fun receive(stopOnShutdown: Boolean): Boolean {
         if (needsInput()) {
             if (stopOnShutdown && isClosing) return false
@@ -66,7 +66,7 @@ class TcpConnection internal constructor(
                 clearReader()
             }
         }
-        if (stopOnShutdown && isClosing) return false
+        if (stopOnShutdown && isClosing && !hasMoreInput) return false
         return inputReady()
     }
 

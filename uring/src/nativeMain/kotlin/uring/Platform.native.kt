@@ -2,7 +2,6 @@
 
 package uring
 
-import kotlin.native.concurrent.Future
 import kotlin.native.concurrent.ObsoleteWorkersApi
 import kotlin.native.concurrent.TransferMode
 import kotlin.native.concurrent.Worker
@@ -63,17 +62,10 @@ actual fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int
 }
 
 @OptIn(ObsoleteWorkersApi::class)
-internal actual fun startThread(name: String, block: () -> Unit): ThreadHandle {
+internal actual fun startThread(name: String, block: () -> Unit) {
     val worker = Worker.start(name = name)
-    return ThreadHandle(worker, worker.execute(TransferMode.SAFE, { block }) { it() })
-}
-
-@OptIn(ObsoleteWorkersApi::class)
-internal actual class ThreadHandle(private val worker: Worker, private val future: Future<Unit>) {
-    actual fun join() {
-        future.result
-        worker.requestTermination().result
-    }
+    val _ = worker.execute(TransferMode.SAFE, { block }) { it() }
+    val _ = worker.requestTermination() // once the block has returned
 }
 
 @kotlin.native.concurrent.ThreadLocal

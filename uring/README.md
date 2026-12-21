@@ -35,18 +35,28 @@ fat JAR sets the equivalent manifest attribute.
 * Cancelling a flush aborts the connection. A prefix might have reached the peer.
   The output mapping and descriptor stay owned until the terminal send and receive
   completions arrive. Retry a partial send only while its writer is active.
+* `Server.stop(gracePeriod, timeout)` is the graceful stop: `complete()`, then `cancel()` for
+  the handlers left after `gracePeriod`, then a wait for them to end. `timeout` bounds the
+  whole of it, and `stop` returns false when a handler still runs by then. It suspends;
+  call it outside the handlers.
 * `Server.complete()` stops accepting and lets existing handlers finish. HTTP stops
-  admitting requests, wakes idle keep-alive readers, and flushes responses already
-  in progress. Unstarted pipelined requests are dropped. TCP protocols can use
-  `receive(stopOnShutdown = true)` at their request boundary. A plain `receive()`
+  waiting for requests and closes idle keep-alive connections. The next response says
+  `Connection: close` and no request is taken after it (RFC 9112, 9.6); one that arrived
+  behind a response without it is still answered. TCP protocols can use
+  `receive(stopOnShutdown = true)` at their request boundary: it delivers what has
+  arrived, then returns false. A plain `receive()`
   can keep the server open indefinitely.
 * `Server.cancel()` requests cooperative cancellation, including during a drain.
-  `stop()` remains an alias. Use `withContext(NonCancellable)` for suspending cleanup
+  Use `withContext(NonCancellable)` for suspending cleanup
   in a cancelled handler's `finally` block.
-* After either operation call `Server.join()` outside the proactors. It blocks until
+* After either operation call `Server.stop()` or the blocking `Server.join()`. They wait until
   handlers, attached children, and ring cleanup finish. Detached work is outside
-  this guarantee. A fatal ring error is reported by `join()` and may prevent cleanup.
+  this guarantee. A fatal ring error is reported by both and may prevent cleanup.
   Mappings still in use by the kernel are then retained until process exit.
+* Work dispatched to a proactor that has stopped is cancelled and resumed on
+  `Dispatchers.Default`, as with a closed executor of kotlinx.coroutines. Only detached
+  work can get there. Its `finally` blocks run, but a suspension in them is cancelled,
+  `NonCancellable` or not.
 
 ## Running suspend handlers
 
@@ -96,7 +106,8 @@ SERVERS_TO_RUN="uring-jvm uring-native" bench/run.sh
 The checks boot the packaged code on Java 22 and 25. They cover CQ pressure, overlapping
 copies, bind failure, timeout cancellation, a stalled send, two receive buffers,
 dispatcher handoff, cancellation after a queued resume, graceful drain, escalation
-to cancellation, suspending finalizers and restart.
+to cancellation, suspending finalizers, restart, `stop` with its grace period and timeout, and
+work posted to a proactor that stops or has failed. HTTP checks cover how connections end.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine

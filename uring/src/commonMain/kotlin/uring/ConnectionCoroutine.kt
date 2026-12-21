@@ -4,7 +4,6 @@ import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.AbstractCoroutine
 import kotlinx.coroutines.InternalCoroutinesApi
-import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.handleCoroutineException
 
 /**
@@ -39,7 +38,7 @@ internal class ConnectionCoroutine(
     }
 
     override fun onCancelling(cause: Throwable?) {
-        if (cause != null) owner.dispatch(context, Runnable { wake(Result.success(Unit)) })
+        if (cause != null) owner.post(Proactor.OwnTask { wake(Result.success(Unit)) })
     }
 
     override fun handleJobException(exception: Throwable): Boolean {
@@ -53,6 +52,6 @@ internal class ConnectionCoroutine(
     // The last child may finish on another dispatcher.
     private fun finish() {
         if (currentProactor === owner) connection.finish()
-        else owner.dispatch(context, Runnable { connection.finish() })
+        else owner.post(Proactor.OwnTask { connection.finish() })
     }
 }

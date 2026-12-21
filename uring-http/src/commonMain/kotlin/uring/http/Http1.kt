@@ -10,8 +10,12 @@ import uring.putByte
 class HttpResponse @PublishedApi internal constructor(private val connection: TcpConnection) {
     @PublishedApi internal var written = false
 
+    /** The connection closes after this response, which says so (RFC 9112, 9.6). */
+    @PublishedApi internal var last = false
+
     /** Writes the whole response: status line, Content-Type when given, Content-Length and [body]. */
     fun respond(status: Int, contentType: ByteArray?, body: ByteArray) {
+        if (connection.isClosing) last = true
         val line = statusLine(status)
         var digits = 1
         var v = body.size
@@ -19,7 +23,8 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
 
         // Reserve once for the whole response. Sum in Long before writing through raw addresses.
         val typeLength = if (contentType == null) 0L else CONTENT_TYPE.size.toLong() + contentType.size + CRLF.size
-        val length = line.size + typeLength + CONTENT_LENGTH.size + digits + CRLFCRLF.size + body.size
+        val closeLength = if (last) CONNECTION_CLOSE.size else 0
+        val length = line.size + typeLength + closeLength + CONTENT_LENGTH.size + digits + CRLFCRLF.size + body.size
         require(length <= Int.MAX_VALUE)
         var at = connection.reserve(length.toInt())
         at = copy(line, at)
@@ -28,6 +33,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
             at = copy(contentType, at)
             at = copy(CRLF, at)
         }
+        if (last) at = copy(CONNECTION_CLOSE, at)
         at = copy(CONTENT_LENGTH, at)
         v = body.size
         for (i in digits - 1 downTo 0) {
@@ -47,6 +53,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
 
     private companion object {
         val CONTENT_TYPE = "Content-Type: ".encodeToByteArray()
+        val CONNECTION_CLOSE = "Connection: close\r\n".encodeToByteArray()
         val CONTENT_LENGTH = "Content-Length: ".encodeToByteArray()
         val CRLF = "\r\n".encodeToByteArray()
         val CRLFCRLF = "\r\n\r\n".encodeToByteArray()
@@ -77,8 +84,8 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
  * A head is parsed where it lies in the provided buffer, and that buffer goes back to the kernel once every head in
  * it is answered. Only a head split across two receives is copied, into a carry buffer, to be parsed whole. Pipelined
  * requests are answered in order and flushed together once no more input is queued. A request with a body is refused:
- * this prototype reads none. During graceful shutdown, finish the active handler and flush its response
- * along with any batched responses. Do not start another handler from the same pipeline.
+ * this prototype reads none. Once the server stops, the next response says `Connection: close` and no request is taken
+ * after it. One that has arrived behind a response without it is still answered (RFC 9112, 9.6).
  */
 suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpRequest, HttpResponse) -> Unit) {
     val request = HttpRequest()
@@ -100,16 +107,16 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
             }
             var position = 0
             while (position < length) {
-                if (isClosing) break@requests
                 val n = parseHead(address + position, length - position, request)
                 if (n == HEAD_INCOMPLETE) break
                 if (n < 0) return refuse(if (n == HEADERS_TOO_LARGE) TOO_LARGE_RESPONSE else BAD_REQUEST_RESPONSE)
                 if (request.hasBody) return refuse(BAD_REQUEST_RESPONSE)
                 response.written = false
+                response.last = !request.keepAlive
                 handler(request, response)
                 if (!response.written) response.respond(500, null, EMPTY)
                 position += n
-                if (!request.keepAlive) break@requests
+                if (response.last) break@requests
             }
             val rest = length - position
             if (rest > 0) {
@@ -121,7 +128,7 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
             if (!inCarry) release()
             if (pendingOutput > 0 && (!hasMoreInput || pendingOutput >= FLUSH_AT)) flush()
         }
-        // A drain can skip the next queued chunk after a batched response.
+        // The last response, and those batched before it.
         if (pendingOutput > 0) flush()
     } finally {
         if (carry != 0L) NativeMemory.free(carry, MAX_HEAD.toLong())

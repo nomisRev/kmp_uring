@@ -7,6 +7,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +24,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -134,12 +139,12 @@ fun main() {
                 check(stalled.await(5, TimeUnit.SECONDS))
                 connect().use {
                     check(waiting.await(5, TimeUnit.SECONDS))
-                    server.stop()
+                    server.cancel()
                     server.join()
                 }
             }
         } finally {
-            server.stop()
+            server.cancel()
             failed.get()?.let { throw it }
         }
     }
@@ -246,5 +251,117 @@ fun main() {
             server.join()
         }
     }
+
+    // stop: a handler that ends within the grace period is let be, one that does not is cancelled, and one that
+    // blocks its thread is reported at the timeout.
+    for (case in listOf("ends", "waits", "blocks")) {
+        val entered = CountDownLatch(1)
+        val cancelled = AtomicInteger()
+        val server = Server(config) { c ->
+            entered.countDown()
+            try {
+                when (case) {
+                    "ends" -> delay(100)
+                    "waits" -> awaitCancellation()
+                    else -> Thread.sleep(1000)
+                }
+                c.write(byteArrayOf(42))
+                c.flush()
+            } catch (e: CancellationException) {
+                cancelled.incrementAndGet()
+                throw e
+            }
+        }.start()
+        connect().use { socket ->
+            check(entered.await(5, TimeUnit.SECONDS))
+            runBlocking {
+                val took = measureTime {
+                    when (case) {
+                        "ends" -> check(server.stop(5.seconds))
+                        "waits" -> check(server.stop(200.milliseconds, 5.seconds))
+                        else -> check(!server.stop(100.milliseconds, 200.milliseconds))
+                    }
+                }
+                check(took in (if (case == "ends") 50 else 200).milliseconds..900.milliseconds) { "$case took $took" }
+                if (case == "blocks") check(server.stop(1.seconds, 5.seconds))
+                check(server.stop()) // again, at once
+            }
+            check(cancelled.get() == if (case == "ends") 0 else 1) { case }
+            // The one that blocks had queued its send: a cancelled flush may still reach the peer.
+            if (case != "blocks") check(socket.getInputStream().read() == if (case == "ends") 42 else -1) { case }
+        }
+        server.join()
+        check(runCatching { connectOnce(port) }.exceptionOrNull() is ConnectException)
+    }
+    runBlocking {
+        val server = Server(config) {}
+        check(server.stop())
+        check(runCatching { server.start() }.isFailure)
+    }
+
+    // Work for a proactor that has stopped, or that failed, is cancelled and cleans up elsewhere. Nothing hangs.
+    for (fails in listOf(false, true)) {
+        val entered = CountDownLatch(1)
+        val ended = CountDownLatch(1)
+        val dispatcher = AtomicReference<ContinuationInterceptor>()
+        val detached = AtomicReference<Job>()
+        val timed = AtomicReference<Job>()
+        val cleaned = AtomicInteger()
+        val server = Server(config) { c ->
+            val on = currentCoroutineContext()[ContinuationInterceptor]!!
+            dispatcher.set(on)
+            detached.set(CoroutineScope(on).launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    delay(60_000)
+                } finally {
+                    cleaned.incrementAndGet()
+                    withContext(NonCancellable) { delay(5) } // cut short, as on a closed executor
+                }
+            })
+            timed.set(CoroutineScope(on).launch(start = CoroutineStart.UNDISPATCHED) {
+                withTimeoutOrNull(60_000) { CompletableDeferred<Unit>().await() }
+            })
+            entered.countDown()
+            try {
+                if (fails) c.receive()
+            } finally {
+                ended.countDown()
+            }
+        }.start()
+        connect().use {
+            check(entered.await(5, TimeUnit.SECONDS))
+            if (fails) {
+                (dispatcher.get() as Proactor).post { error("broken") }
+                check(runCatching { server.join() }.exceptionOrNull()?.message == "broken")
+                check(runCatching { runBlocking { server.stop() } }.exceptionOrNull()?.message == "broken")
+            } else runBlocking { check(server.stop()) }
+            check(ended.await(5, TimeUnit.SECONDS))
+        }
+        runBlocking {
+            check(withTimeoutOrNull(5000) { detached.get().join(); timed.get().join() } != null)
+            check(cleaned.get() == 1 && detached.get().isCancelled && timed.get().isCancelled) {
+                "fails $fails, cleaned $cleaned, detached ${detached.get()}, timed ${timed.get()}"
+            }
+            val late = CoroutineScope(dispatcher.get()).launch { error("must not run") }
+            check(withTimeoutOrNull(5000) { late.join() } != null && late.isCancelled)
+        }
+    }
+
+    // Work posted from other threads while the proactor stops either runs or is cancelled.
+    repeat(50) {
+        val dispatcher = CompletableDeferred<ContinuationInterceptor>()
+        val server = Server(config) { dispatcher.complete(currentCoroutineContext()[ContinuationInterceptor]!!) }.start()
+        connect().close()
+        runBlocking {
+            val scope = CoroutineScope(dispatcher.await())
+            val jobs = List(4) {
+                scope.launch(Dispatchers.Default) { while (true) withContext(dispatcher.await()) {} }
+            }
+            check(server.stop(5.seconds, 5.seconds))
+            check(withTimeoutOrNull(5000) { jobs.forEach { it.join() } } != null)
+        }
+    }
     println("Linux checks passed")
 }
+
+private fun connectOnce(port: Int) = Socket("127.0.0.1", port).close()

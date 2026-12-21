@@ -28,11 +28,7 @@ expect fun copyToNative(src: ByteArray, srcOffset: Int, dst: Long, length: Int)
 expect fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int)
 
 /** Runs [block] on a new platform thread. */
-internal expect fun startThread(name: String, block: () -> Unit): ThreadHandle
-
-internal expect class ThreadHandle {
-    fun join()
-}
+internal expect fun startThread(name: String, block: () -> Unit)
 
 /** The proactor whose loop runs on the calling thread, if any: a thread-local. */
 internal expect var currentProactor: Proactor?

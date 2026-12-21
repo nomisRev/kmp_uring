@@ -7,15 +7,19 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -25,6 +29,10 @@ import kotlinx.coroutines.launch
  * resumes the coroutines whose operations completed. A coroutine started here stays here: a connection's handler,
  * its `delay` and `withTimeout` (ring timeouts) and its children all run on this core. Other threads hand work in
  * through [dispatch], which wakes the ring through an eventfd.
+ *
+ * A coroutine that is dispatched here after the proactor has stopped is cancelled and ends on [Dispatchers.Default],
+ * as with a closed executor of kotlinx.coroutines: a suspension in its cleanup is cancelled too. A connection's
+ * handler and its children never get there, since the proactor stops after them.
  */
 @OptIn(InternalCoroutinesApi::class)
 class Proactor internal constructor(
@@ -37,7 +45,6 @@ class Proactor internal constructor(
     private var listener = -1
     private var wakeFd = -1
     private var wakeBuffer = 0L
-    private var thread: ThreadHandle? = null
 
     private val onThread: Boolean get() = currentProactor === this
 
@@ -67,22 +74,23 @@ class Proactor internal constructor(
     private var active = 0
     private val waking = AtomicBoolean(false)
     private var wakeValue = 0L
-    private var failure: Throwable? = null
+
+    /** Completes when the thread has given back everything it had; [failure] is what ended it early. */
+    internal val stopped = Job()
+    internal var failure: Throwable? = null
+        private set
 
     internal fun start(stopAll: () -> Unit) {
-        thread = startThread("uring-$index") {
+        startThread("uring-$index") {
             try {
                 run()
             } catch (cause: Throwable) {
                 failure = cause
                 stopAll()
+            } finally {
+                stopped.complete()
             }
         }
-    }
-
-    internal fun join(): Throwable? {
-        thread?.join()
-        return failure
     }
 
     internal fun shutdown(cancel: Boolean) {
@@ -92,9 +100,9 @@ class Proactor internal constructor(
     }
 
     private fun run() {
-        if (config.pin) Linux.pinToAllowedCpu(index)
         currentProactor = this
         try {
+            if (config.pin) Linux.pinToAllowedCpu(index)
             ring = Ring(config.ringEntries)
             buffers = BufferRing(ring, group = 0, count = config.recvBuffers, size = config.recvBufferSize)
             timespecs = Linux.allocate(MAX_TIMERS * 16L)
@@ -107,7 +115,7 @@ class Proactor internal constructor(
             armWake()
             loop()
         } finally {
-            currentProactor = null
+            refuseWork()
             sleeping.store(false)
             while (!waking.compareAndSet(false, true)) { /* wait for eventfd write */ }
             if (wakeFd >= 0) Linux.close(wakeFd)
@@ -124,6 +132,30 @@ class Proactor internal constructor(
         }
     }
 
+    /**
+     * From here on [post] refuses. A drained ring has nothing left but the timers of coroutines that are no children
+     * of a connection. A ring that failed also has handlers waiting for it: they are cancelled, and end elsewhere.
+     */
+    private fun refuseWork() {
+        currentProactor = null
+        val late = inOrder(remote.exchange(CLOSED))
+        for (c in connections) c?.done = true // its descriptor is about to be closed: nothing may use it
+        supervisor.cancel()
+        for (c in connections) c?.job?.wake(Result.success(Unit))
+        for (timer in timers) {
+            timer?.continuation?.cancel(rejection())
+            timer?.job?.cancel(rejection())
+        }
+        for (block in tasks) if (block !is OwnTask) Dispatchers.Default.dispatch(Dispatchers.Default, block)
+        var task = late
+        while (task != null) {
+            if (task.block !is OwnTask) Dispatchers.Default.dispatch(Dispatchers.Default, task.block)
+            task = task.next
+        }
+    }
+
+    private fun rejection() = CancellationException("The proactor has stopped")
+
     private fun beginShutdown(next: Int) {
         if (shutdown == RUNNING) {
             if (accepting) {
@@ -132,7 +164,7 @@ class Proactor internal constructor(
             }
             // The last child can finish on a different dispatcher while the ring is asleep.
             supervisor.invokeOnCompletion {
-                if (!onThread) dispatch(this, Runnable {})
+                if (!onThread) post(OwnTask {})
             }
         }
         shutdown = next
@@ -161,6 +193,8 @@ class Proactor internal constructor(
                 starved.clear()
             }
             if (shutdown != RUNNING && !accepting && active == 0 && supervisor.isCompleted && tasks.isEmpty()) {
+                // What was posted before this runs; what comes after is refused.
+                if (!remote.compareAndSet(null, CLOSED)) continue
                 // Complete the eventfd read before unmapping its destination.
                 wake()
                 while (wakeArmed) {
@@ -189,22 +223,40 @@ class Proactor internal constructor(
     override fun isDispatchNeeded(context: CoroutineContext): Boolean = true
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
+        if (post(block)) return
+        context[Job]?.cancel(rejection())
+        Dispatchers.Default.dispatch(context, block)
+    }
+
+    /** Queues [block] for this thread, or returns false when the proactor has stopped and will not run it. */
+    internal fun post(block: Runnable): Boolean {
         if (onThread) {
             tasks.addLast(block)
-            return
+            return true
         }
         val task = RemoteTask(block, null)
         while (true) {
             val head = remote.load()
+            if (head === CLOSED) return false
             task.next = head
             if (remote.compareAndSet(head, task)) break
         }
         if (sleeping.compareAndSet(true, false)) wake()
+        return true
     }
 
     private fun takeRemote() {
         if (remote.load() == null) return
-        var head = remote.exchange(null)
+        var task = inOrder(remote.exchange(null))
+        while (task != null) {
+            tasks.addLast(task.block)
+            task = task.next
+        }
+    }
+
+    // The stack has the last one on top.
+    private fun inOrder(stack: RemoteTask?): RemoteTask? {
+        var head = stack
         var ordered: RemoteTask? = null
         while (head != null) {
             val next = head.next
@@ -212,10 +264,7 @@ class Proactor internal constructor(
             ordered = head
             head = next
         }
-        while (ordered != null) {
-            tasks.addLast(ordered.block)
-            ordered = ordered.next
-        }
+        return ordered
     }
 
     private fun wake() {
@@ -238,24 +287,45 @@ class Proactor internal constructor(
 
     // --- Delay: ring timeouts ---------------------------------------------------------------------------------
 
-    private class Timer(val continuation: CancellableContinuation<Unit>?, val block: Runnable?, val generation: Int)
+    // [job] is the coroutine that [block] times out.
+    private class Timer(
+        val continuation: CancellableContinuation<Unit>?,
+        val block: Runnable?,
+        val job: Job?,
+        val generation: Int,
+    )
 
     private var timerGeneration = 0
 
     override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
+        if (!onThread) {
+            val elsewhere = delayElsewhere(timeMillis) { continuation.resume(Unit) }
+            continuation.invokeOnCancellation { elsewhere.cancel() }
+            return
+        }
         val generation = ++timerGeneration
-        val slot = addTimer(timeMillis, Timer(continuation, null, generation))
+        val slot = addTimer(timeMillis, Timer(continuation, null, null, generation))
         continuation.invokeOnCancellation { cancelTimer(slot, generation) }
     }
 
     override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle {
+        if (!onThread) {
+            val elsewhere = delayElsewhere(timeMillis) { block.run() }
+            return DisposableHandle { elsewhere.cancel() }
+        }
         val generation = ++timerGeneration
-        val slot = addTimer(timeMillis, Timer(null, block, generation))
+        val slot = addTimer(timeMillis, Timer(null, block, context[Job], generation))
         return DisposableHandle { cancelTimer(slot, generation) }
     }
 
+    // Off the thread there is no ring to ask: the cleanup of a coroutine that was refused, or one started undispatched.
+    private fun delayElsewhere(timeMillis: Long, block: () -> Unit): Job =
+        CoroutineScope(Dispatchers.Default).launch {
+            delay(timeMillis.milliseconds)
+            block()
+        }
+
     private fun addTimer(timeMillis: Long, timer: Timer): Int {
-        check(onThread) { "a ring timer is set from its own proactor" }
         val slot = freeTimers.removeFirstOrNull() ?: timers.size.also {
             check(it < MAX_TIMERS) { "more than $MAX_TIMERS timers at once" }
             timers.add(null)
@@ -272,7 +342,10 @@ class Proactor internal constructor(
     }
 
     private fun cancelTimer(slot: Int, generation: Int) {
-        if (!onThread) return dispatch(this, Runnable { cancelTimer(slot, generation) })
+        if (!onThread) {
+            post(OwnTask { cancelTimer(slot, generation) })
+            return
+        }
         val timer = timers[slot] ?: return
         if (timer.generation != generation) return
         val sqe = ring.prepare(Uring.OP_TIMEOUT_REMOVE, -1, userData(KIND_IGNORE, 0, 0))
@@ -364,7 +437,7 @@ class Proactor internal constructor(
                 if (!accepting && !closing) {
                     if (res >= 0) armAccept()
                     else scope.launch {
-                        kotlinx.coroutines.delay(10.milliseconds)
+                        delay(10.milliseconds)
                         armAccept()
                     }
                 }
@@ -411,10 +484,16 @@ class Proactor internal constructor(
 
     private class RemoteTask(val block: Runnable, var next: RemoteTask?)
 
+    /** Work on the proactor's own state: it runs on this thread or not at all. */
+    internal fun interface OwnTask : Runnable
+
     internal companion object {
         private const val RUNNING = 0
         private const val DRAINING = 1
         private const val CANCELLING = 2
+
+        // On top of the stack of a proactor that takes no more work.
+        private val CLOSED = RemoteTask(Runnable {}, null)
 
         const val KIND_ACCEPT = 1
         const val KIND_RECV = 2
