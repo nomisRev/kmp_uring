@@ -82,7 +82,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
  * Serves HTTP/1.1 on this connection until the peer closes or a request ends it.
  *
  * A head is parsed where it lies in the provided buffer, and that buffer goes back to the kernel once every head in
- * it is answered. Only a head split across two receives is copied, into a carry buffer, to be parsed whole. Pipelined
+ * it is answered. Only a head split across receives is copied, into a carry buffer, to be parsed whole. Pipelined
  * requests are answered in order and flushed together once no more input is queued. A request with a body is refused:
  * this prototype reads none. Once the server stops, the next response says `Connection: close` and no request is taken
  * after it. One that has arrived behind a response without it is still answered (RFC 9112, 9.6).
@@ -94,28 +94,35 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
     var carryLength = 0
     try {
         requests@ while (receive(stopOnShutdown = true)) {
-            var address = chunkAddress
-            var length = chunkLength
-            val inCarry = carryLength > 0
-            if (inCarry) {
-                if (carryLength + length > MAX_HEAD) return refuse(TOO_LARGE_RESPONSE)
-                copyMemory(address, carry + carryLength, length)
-                release()
-                carryLength += length
-                address = carry
-                length = carryLength
-            }
+            val address = chunkAddress
+            val length = chunkLength
             var position = 0
             while (position < length) {
-                val n = parseHead(address + position, length - position, request)
-                if (n == HEAD_INCOMPLETE) break
+                val n: Int
+                if (carryLength > 0) {
+                    // Only this head is parsed in the carry. What follows it is parsed where it lies.
+                    val taken = minOf(length, MAX_HEAD - carryLength)
+                    copyMemory(address, carry + carryLength, taken)
+                    n = parseHead(carry, carryLength + taken, request)
+                    if (n == HEAD_INCOMPLETE) {
+                        carryLength += taken
+                        if (carryLength == MAX_HEAD) return refuse(TOO_LARGE_RESPONSE)
+                        position = length
+                        break
+                    }
+                    position = n - carryLength
+                    carryLength = 0
+                } else {
+                    n = parseHead(address + position, length - position, request)
+                    if (n == HEAD_INCOMPLETE) break
+                    position += n
+                }
                 if (n < 0) return refuse(if (n == HEADERS_TOO_LARGE) TOO_LARGE_RESPONSE else BAD_REQUEST_RESPONSE)
                 if (request.hasBody) return refuse(BAD_REQUEST_RESPONSE)
                 response.written = false
                 response.last = !request.keepAlive
                 handler(request, response)
                 if (!response.written) response.respond(500, null, EMPTY)
-                position += n
                 if (response.last) break@requests
             }
             val rest = length - position
@@ -123,9 +130,9 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
                 if (rest >= MAX_HEAD) return refuse(TOO_LARGE_RESPONSE)
                 if (carry == 0L) carry = NativeMemory.allocate(MAX_HEAD.toLong())
                 copyMemory(address + position, carry, rest)
+                carryLength = rest
             }
-            carryLength = rest
-            if (!inCarry) release()
+            release()
             if (pendingOutput > 0 && (!hasMoreInput || pendingOutput >= FLUSH_AT)) flush()
         }
         // The last response, and those batched before it.

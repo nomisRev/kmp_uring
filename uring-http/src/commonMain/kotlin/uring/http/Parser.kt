@@ -187,6 +187,7 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     var count = 0
     var hasBody = false
     var keepAlive = request.minorVersion == 1
+    var close = false
     while (true) {
         if (p == end) return HEAD_INCOMPLETE
         if (getByte(p) == CR) {
@@ -227,14 +228,15 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
             ) hasBody = true
             17 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, TRANSFER_ENCODING)) hasBody = true
             10 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, CONNECTION)) {
-                if (request.listsToken(valueStart, valueLength, CLOSE)) keepAlive = false
+                // Several lines are one list (RFC 9110, 5.3), and `close` in it wins (RFC 9112, 9.3).
+                if (request.listsToken(valueStart, valueLength, CLOSE)) close = true
                 else if (request.listsToken(valueStart, valueLength, KEEP_ALIVE)) keepAlive = true
             }
         }
     }
     request.headerCount = count
     request.hasBody = hasBody
-    request.keepAlive = keepAlive
+    request.keepAlive = keepAlive && !close
     return (p - address).toInt()
 }
 
