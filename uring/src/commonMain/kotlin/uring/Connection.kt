@@ -2,13 +2,13 @@ package uring
 
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
-import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.intrinsics.intercepted
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
@@ -100,14 +100,14 @@ class TcpConnection internal constructor(
     // while registering a wait. Keep the intrinsic in the caller's state machine.
     @PublishedApi
     internal suspend inline fun awaitIo(write: Boolean, stopOnShutdown: Boolean) {
-        if (usesConnectionJob(coroutineContext)) {
-            suspendCoroutineUninterceptedOrReturn<Unit> {
+        if (usesConnectionJob(currentCoroutineContext())) {
+            suspendCoroutineUninterceptedOrReturn {
                 park(it.intercepted(), write, stopOnShutdown)
                 COROUTINE_SUSPENDED
             }
             checkActive()
         } else {
-            suspendCancellableCoroutine<Unit> { register(it, write, stopOnShutdown) }
+            suspendCancellableCoroutine { register(it, write, stopOnShutdown) }
         }
     }
 
