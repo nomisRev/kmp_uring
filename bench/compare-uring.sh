@@ -59,7 +59,7 @@ for round in 1 2 3; do
         '[$name,"fixed-json",$r,.summary.requestsPerSec,
           (.latencyPercentiles | (.p50,.p90,.p99,."p99.9")*1e6 | round),
           (.summary.slowest * 1e6 | round),(.errorDistribution|map(.)|add//0),
-          (.statusCodeDistribution|del(."200")|map(.)|add//0)] | join(",")'
+          (.statusCodeDistribution|to_entries|map(select(.key|startswith("2")|not).value)|add//0)] | join(",")'
     kill "$pid"
     wait "$pid" || true
     echo "$name round $round server exceptions" >&2
@@ -90,13 +90,20 @@ for scenario in ("plaintext", "json", "pipeline16", "fixed-json"):
             return [float(r[key]) for r in group]
         rates = values("rps")
         rps = median(rates)
-        p50, p99, p999 = [median(values(key)) for key in ("p50_us", "p99_us", "p999_us")]
+        def percentile(key):
+            samples = values(key)
+            return median(samples) if min(samples) > 0 else None
+        p50, p99, p999 = [percentile(key) for key in ("p50_us", "p99_us", "p999_us")]
         if server == "before":
             base, latency = rps, p99
         rate_change = "—" if server == "before" or scenario == "fixed-json" else f"{rps/base-1:+.1%}"
-        p99_change = "—" if server == "before" else f"{p99/latency-1:+.1%}"
+        p99_change = "—" if server == "before" or not latency or not p99 else f"{p99/latency-1:+.1%}"
+        def display(value):
+            return "—" if value is None else f"{value:,.0f}"
         print(f"| {scenario} | {server} | {rps:,.0f} | {min(rates):,.0f}–{max(rates):,.0f} | "
-              f"{rate_change} | {p50:,.0f} | {p99:,.0f} | {p99_change} | {p999:,.0f} | "
+              f"{rate_change} | {display(p50)} | {display(p99)} | {p99_change} | {display(p999)} | "
               f"{sum(values('errors')):.0f} | {sum(values('non2xx')):.0f} |")
+if any(float(r[key]) <= 0 for r in rows for key in ("p50_us", "p99_us", "p999_us")):
+    print("\nLatency values and comparisons are omitted if any contributing round lacks a valid percentile.")
 print("\nErrors and non-2xx counts are totals across all three rounds. See [measurements](results.csv) and [environment](environment.txt).")
 PY

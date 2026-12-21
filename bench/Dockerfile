@@ -6,8 +6,8 @@ ARG OHA_VERSION=1.8.0
 RUN arch=$(dpkg --print-architecture) \
     && curl -fsSL -o /usr/local/bin/oha "https://github.com/hatoo/oha/releases/download/v${OHA_VERSION}/oha-linux-${arch}" \
     && chmod +x /usr/local/bin/oha && oha --version
-# 45: the last before WASI preview 1 sockets (-S preview2=n -S tcplisten) became an error in 47; Kotlin/Wasm
-# cannot build a component for wasi:sockets.
+# The wasm-wasi benchmark needs the legacy Preview 1 socket implementation
+# (-S preview2=n -S tcplisten), removed in Wasmtime 47.
 ARG WASMTIME_VERSION=45.0.0
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm -rf /var/lib/apt/lists/* \
     && arch=$(uname -m) \

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Benchmarks every server in SERVERS (default: all four; SERVERS_TO_RUN picks) inside Docker's Linux VM.
+# Benchmarks the servers selected by SERVERS_TO_RUN inside Docker's Linux VM.
 #
 # The server runs alone on SERVER_CPUS with THREADS event loops/proactors; wrk and oha run on CLIENT_CPUS and reach it
 # over the server container's loopback. Per server: start, measure startup and idle memory, warm up, then ROUNDS
@@ -34,42 +34,53 @@ echo "server,startup_ms,idle_rss_kb,peak_rss_kb,cpu_s,requests" > "$OUT/resource
   echo "docker: $(docker info --format '{{.ServerVersion}} kernel {{.KernelVersion}} {{.NCPU}} cpus {{.MemTotal}} bytes')"
   echo "host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -a)"
   echo "server cpus $SERVER_CPUS, threads $THREADS; client cpus $CLIENT_CPUS, wrk -t$WRK_THREADS -c$CONNECTIONS"
-  echo "rounds $ROUNDS x ${DURATION}s, warmup ${WARMUP}s, fixed rate $RATE/s; JVM_OPTS $JVM_OPTS"
+  echo "rounds $ROUNDS x ${DURATION}s, warmup ${WARMUP}s, fixed rate $RATE/s (oha -w); JVM_OPTS $JVM_OPTS"
   docker run --rm uring-bench java -version 2>&1 | head -1
 } > "$OUT/environment.txt"
 
-client() { docker run --rm --network container:srv --cpuset-cpus "$CLIENT_CPUS" -v "$PWD/bench:/bench:ro" "$@"; }
+client() { docker run --rm --network "container:$server_id" --cpuset-cpus "$CLIENT_CPUS" -v "$PWD/bench:/bench:ro" "$@"; }
 
 wrk_run() { # name scenario round path depth
   local line
   line=$(client -e DEPTH="$5" uring-bench wrk -t"$WRK_THREADS" -c"$CONNECTIONS" -d"${DURATION}s" -s /bench/wrk.lua "http://127.0.0.1:8080$4" | grep '^RESULT' | cut -d' ' -f2-)
   echo "$line" | jq -r --arg s "$1" --arg sc "$2" --arg r "$3" '[$s,$sc,$r,.rps,.p50_us,.p90_us,.p99_us,.p999_us,.max_us,.errors,.non2xx]|@csv' | tr -d '"' >> "$CSV"
-  printf '  %-16s round %s  %10.0f req/s  p99 %6s us\n' "$2" "$3" "$(echo "$line" | jq .rps)" "$(echo "$line" | jq .p99_us)"
+  requests=$((requests + $(echo "$line" | jq .requests)))
+  printf '  %-16s round %s  %10.0f req/s  p99 %9s\n' "$2" "$3" "$(echo "$line" | jq .rps)" "$(echo "$line" | jq -r 'if .p99_us > 0 then "\(.p99_us) us" else "n/a" end')"
 }
 
 oha_run() { # name round
   local json
-  json=$(client uring-bench oha --no-tui --json -z "${DURATION}s" -c 64 -q "$RATE" --latency-correction "http://127.0.0.1:8080/users/42")
+  # Let in-flight HTTP/1 requests finish instead of counting deadline aborts as errors.
+  json=$(client uring-bench oha --no-tui --json -z "${DURATION}s" -w -c 64 -q "$RATE" --latency-correction "http://127.0.0.1:8080/users/42")
+  echo "$json" | jq -c '{errorDistribution,statusCodeDistribution}' >> "$OUT/$1-oha.jsonl"
   echo "$json" | jq -r --arg s "$1" --arg r "$2" '[$s,"fixed-rate-json",$r,.summary.requestsPerSec,
     (.latencyPercentiles.p50*1e6|floor),(.latencyPercentiles.p90*1e6|floor),(.latencyPercentiles.p99*1e6|floor),(.latencyPercentiles["p99.9"]*1e6|floor),
-    (.summary.slowest*1e6|floor),0,((.statusCodeDistribution|to_entries|map(select(.key!="200"))|map(.value)|add)//0)]|@csv' | tr -d '"' >> "$CSV"
+    (.summary.slowest*1e6|floor),(.errorDistribution|map(.)|add//0),
+    (.statusCodeDistribution|to_entries|map(select(.key|startswith("2")|not).value)|add//0)]|@csv' | tr -d '"' >> "$CSV"
+  requests=$((requests + $(echo "$json" | jq '.statusCodeDistribution|map(.)|add//0')))
   printf '  %-16s round %s  %10.0f req/s  p99 %6s us\n' "fixed-rate-json" "$2" "$(echo "$json" | jq .summary.requestsPerSec)" "$(echo "$json" | jq '.latencyPercentiles.p99*1e6|floor')"
 }
 
-server_pid() { docker exec srv bash -c "pgrep -f 'kronos-app|netty-app|uring-app|wasmtime' | head -1"; }
-proc() { docker exec srv bash -c "$1"; }
+proc() { docker exec "$server_id" bash -c "$1"; }
+cleanup_server() {
+  if [[ -n ${server_id:-} ]]; then
+    docker rm -f "$server_id" >/dev/null 2>&1 || true
+    server_id=
+  fi
+}
+server_id=
+trap cleanup_server EXIT
 
 for name in $SERVERS; do
   echo "== $name"
-  docker rm -f srv >/dev/null 2>&1 || true
-  docker run -d --name srv --cpuset-cpus "$SERVER_CPUS" --security-opt seccomp=unconfined --ulimit nofile=65536:65536 \
-    -e THREADS="$THREADS" -e PIN=1 -v "$PWD:/app:ro" uring-bench sleep infinity >/dev/null
+  command=$(server_cmd "$name")
+  server_id=$(docker run -d --cpuset-cpus "$SERVER_CPUS" --security-opt seccomp=unconfined --ulimit nofile=65536:65536 \
+    -e THREADS="$THREADS" -e PIN=1 -v "$PWD:/app:ro" uring-bench sleep infinity)
   start=$(proc 'date +%s%N')
-  proc "nohup $(server_cmd "$name") >/tmp/server.log 2>&1 &"
-  proc 'for i in $(seq 1000); do curl -sf -o /dev/null localhost:8080/plaintext && break; sleep 0.01; done'
+  pid=$(proc "nohup $command >/tmp/server.log 2>&1 & echo \$!")
+  proc 'for i in $(seq 1000); do curl -sf -o /dev/null localhost:8080/plaintext && exit 0; sleep 0.01; done; cat /tmp/server.log >&2; exit 1'
   ready=$(proc 'date +%s%N')
   startup_ms=$(( (ready - start) / 1000000 ))
-  pid=$(server_pid)
   sleep 1
   idle_rss=$(proc "awk '/VmRSS/{print \$2}' /proc/$pid/status")
   echo "  started in ${startup_ms} ms, idle RSS ${idle_rss} kB"
@@ -77,7 +88,7 @@ for name in $SERVERS; do
   client uring-bench wrk -t"$WRK_THREADS" -c"$CONNECTIONS" -d"${WARMUP}s" http://127.0.0.1:8080/users/42 >/dev/null
   client uring-bench wrk -t"$WRK_THREADS" -c"$CONNECTIONS" -d"$((WARMUP / 2))s" http://127.0.0.1:8080/plaintext >/dev/null
   cpu0=$(proc "awk '{print \$14+\$15}' /proc/$pid/stat")
-  rows0=$(wc -l < "$CSV")
+  requests=0
 
   for round in $(seq "$ROUNDS"); do
     wrk_run "$name" plaintext "$round" /plaintext 1
@@ -89,12 +100,11 @@ for name in $SERVERS; do
   cpu1=$(proc "awk '{print \$14+\$15}' /proc/$pid/stat")
   hz=$(proc 'getconf CLK_TCK')
   peak_rss=$(proc "awk '/VmHWM/{print \$2}' /proc/$pid/status")
-  requests=$(tail -n +"$((rows0 + 1))" "$CSV" | awk -F, -v d="$DURATION" '{s += $4 * d} END {printf "%d", s}')
   cpu_s=$(awk -v a="$cpu0" -v b="$cpu1" -v hz="$hz" 'BEGIN {printf "%.1f", (b - a) / hz}')
   echo "$name,$startup_ms,$idle_rss,$peak_rss,$cpu_s,$requests" >> "$OUT/resources.csv"
   echo "  peak RSS ${peak_rss} kB, ${cpu_s} CPU s for ${requests} requests"
   proc 'cat /tmp/server.log' > "$OUT/$name.log" 2>&1 || true
-  docker rm -f srv >/dev/null
+  cleanup_server
 done
 
 python3 bench/summarize.py "$OUT" | tee "$OUT/summary.md"

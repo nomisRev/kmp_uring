@@ -13,11 +13,9 @@ import kronos.glyph11.Glyph11
 import kronos.glyph11.HttpParseException
 import kronos.glyph11.RequestHead
 
-// The workload of shared/src/bench/Workload.kt on WASI preview 1 sockets: one thread, as WASI has none, and one
-// poll_oneoff per turn of the loop over the listener and every connection. The host (wasmtime) owns the sockets and
-// waits on them with its own poller; nothing here reaches io_uring.
-//
-//   wasmtime run -W gc=y,function-references=y,exceptions=y -S tcplisten=0.0.0.0:8080 --invoke serve wasm-app.wasm
+// One thread runs the shared workload on WASI Preview 1 sockets. Each poll_oneoff covers the listener
+// and all connections. Wasmtime owns the sockets and runs the poller. See scripts/servers.sh for the
+// pinned runtime's launch flags, including -S preview2=n and the preopened listener.
 
 @WasmImport("wasi_snapshot_preview1", "poll_oneoff")
 private external fun pollOneoff(subscriptions: Int, events: Int, count: Int, eventCount: Int): Int

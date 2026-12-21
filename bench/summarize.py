@@ -14,8 +14,12 @@ for r in rows:
     by[r["server"], r["scenario"]].append(r)
 
 
-def med(rs, key):
-    return statistics.median(float(r[key]) for r in rs)
+def latency_ms(rs, key):
+    samples = [float(r[key]) for r in rs]
+    # wrk can return zero for an unavailable percentile on pipelined runs.
+    if any(value <= 0 for value in samples):
+        return "—"
+    return f"{statistics.median(samples) / 1000:.2f}"
 
 
 for scenario in scenarios:
@@ -27,10 +31,13 @@ for scenario in scenarios:
         if not rs:
             continue
         rps = [float(r["rps"]) for r in rs]
-        print(f"| {s} | {med(rs, 'rps'):,.0f} | {min(rps):,.0f}–{max(rps):,.0f} | {med(rs, 'p50_us') / 1000:.2f} | "
-              f"{med(rs, 'p99_us') / 1000:.2f} | {med(rs, 'p999_us') / 1000:.2f} | "
+        print(f"| {s} | {statistics.median(rps):,.0f} | {min(rps):,.0f}–{max(rps):,.0f} | {latency_ms(rs, 'p50_us')} | "
+              f"{latency_ms(rs, 'p99_us')} | {latency_ms(rs, 'p999_us')} | "
               f"{sum(int(float(r['errors'])) for r in rs)} | {sum(int(float(r['non2xx'])) for r in rs)} |")
     print()
+
+if any(float(r[key]) <= 0 for r in rows for key in ("p50_us", "p99_us", "p999_us")):
+    print("A dash indicates a missing percentile in at least one round. See [raw measurements](results.csv).\n")
 
 print("### Resources\n")
 print("| Server | startup ms | idle RSS MiB | peak RSS MiB | CPU s | requests | requests per CPU s |")

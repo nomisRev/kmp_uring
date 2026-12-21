@@ -76,6 +76,9 @@ Each proactor owns one supervisor. Each accepted connection starts a single
 both the Job in the handler context and the completion passed to the handler.
 Its completion callbacks release the connection after attached children finish.
 This uses `InternalCoroutinesApi` and should be retested on kotlinx.coroutines upgrades.
+Keeping the child separate lets `TcpConnection` expose a concrete socket API without
+inheriting coroutine internals. The cost is one object per accepted connection,
+shared by all keep-alive requests.
 
 `serveHttp` inlines the handler into the connection state machine. In the exact
 connection context, the sequential body can wait on only one operation at a time.
