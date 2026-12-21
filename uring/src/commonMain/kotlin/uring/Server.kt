@@ -35,7 +35,76 @@ class UringConfig(
 
 private val PORT_WAIT = 1.seconds
 
-/** [UringConfig.threads] proactors on one port, each with a listener of its own. */
+/**
+ * [UringConfig.threads] proactors on one port, each with a listener of its own.
+ *
+ * ## Lifecycle
+ *
+ * ```
+ *  NEW ------- stop() -------------------------------------------+
+ *   |                                                            |
+ *   | start()                                                    |
+ *   v                                                            |
+ *  STARTING -- the port is taken, or a ring fails: it throws ----+
+ *   |                                                            |
+ *   | every ring takes connections                               |
+ *   v                                                            |
+ *  RUNNING --- cancel(), or a ring fails -------+                |
+ *   |                                           |                |
+ *   | stop() or complete()                      |                |
+ *   v                                           v                |
+ *  DRAINING -- the grace period is over, --> CANCELLING          |
+ *   |          cancel(), or a ring fails        |                |
+ *   |                                           |                |
+ *   | all handlers have ended                   | all have ended |
+ *   v                                           v                |
+ *  STOPPED <------------------------------------+----------------+
+ * ```
+ *
+ * A server only moves forward, and starts once.
+ *
+ * | State | New connections | Idle connections | Handlers |
+ * |---|---|---|---|
+ * | RUNNING | accepted | kept | run |
+ * | DRAINING | refused | closed | run on, and [TcpConnection.isClosing] is true |
+ * | CANCELLING | refused | closed | cancelled, and waited for |
+ * | STOPPED | refused | closed | have ended |
+ *
+ * An idle connection is one that waits in `receive(stopOnShutdown = true)`, as HTTP does between two requests. A plain
+ * `receive()` belongs to a handler at work.
+ *
+ * [stop] walks through the states by the clock. Both of its times count from the call:
+ *
+ * ```
+ *  stop(gracePeriod = 5.seconds, timeout = 10.seconds)
+ *
+ *  0s                       5s                       10s
+ *  |------- DRAINING -------|------ CANCELLING ------|
+ *  complete()               cancel()                 returns false: a handler still runs.
+ *                                                    The server stays in CANCELLING until it ends.
+ *  returns true as soon as the server is STOPPED
+ * ```
+ *
+ * ## What is cancelled, and by whom
+ *
+ * ```
+ *  SupervisorJob of a proactor             Job of its own, or none
+ *   +- connection: the handler              +- detached coroutine:
+ *   |   +- launch { } in the handler            CoroutineScope(dispatcher).launch { }
+ *   +- connection ...
+ * ```
+ *
+ * - **Handlers and their children** are below the supervisor. DRAINING calls `complete()` on it, which cancels nothing:
+ *   it takes no more children, and completes when the ones it has are done. CANCELLING calls `cancel()` on it, and that
+ *   reaches all of them. The server is STOPPED only after they have ended.
+ * - **Detached coroutines** only borrow the dispatcher. The supervisor does not know them, so it neither waits for them
+ *   nor cancels them, and they run on while there are handlers. When the ring stops, the dispatcher cancels the ones it
+ *   can no longer serve: those in `delay` or `withTimeout` at once, any other when it is next dispatched. One that
+ *   never suspends is never cancelled.
+ *
+ * A ring that fails cancels the handlers of all rings, and [start], [join] and [stop] throw what it failed with. Its own
+ * handlers are the exception to the rule above: it cannot wait for them, and they end on another dispatcher.
+ */
 class Server(private val config: UringConfig, handler: suspend (TcpConnection) -> Unit) {
     private val proactors = List(config.threads) { Proactor(it, config, handler) }
 
@@ -48,7 +117,8 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
 
     /**
      * Returns when the server listens and every ring takes connections. Throws when the port stays taken for a second, a
-     * [PortTakenException], or when a ring cannot be set up, and then nothing is left running. Blocks the calling thread for as long as that takes.
+     * [PortTakenException], or when a ring cannot be set up, and then nothing is left running. Blocks the calling thread
+     * for as long as that takes.
      */
     fun start(): Server = apply {
         check(started.compareAndSet(false, true)) { "a server starts once" }
@@ -99,7 +169,7 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
      * server then goes on stopping, and another [stop] or [join] waits for it. Throws what a proactor failed with.
      * A caller that is cancelled while it waits cancels the handlers. Call it outside the handlers: it waits for them.
      */
-    suspend fun stop(gracePeriod: Duration = 5.seconds, timeout: Duration = Duration.INFINITE): Boolean {
+    suspend fun stop(gracePeriod: Duration = 5.seconds, timeout: Duration = gracePeriod + 5.seconds): Boolean {
         require(gracePeriod >= Duration.ZERO && timeout >= gracePeriod) { "0 <= gracePeriod <= timeout" }
         check(currentProactor == null) { "a handler cannot wait for its own server to stop" }
         // Never started, and now it cannot be.
