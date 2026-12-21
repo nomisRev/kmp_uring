@@ -7,6 +7,7 @@ import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.intrinsics.intercepted
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -29,6 +30,11 @@ class TcpConnection internal constructor(
     internal var recvArmed = false
     internal var done = false
 
+    /** The handler has ended and our side is shut, but input is still read and dropped: see [Proactor.finished]. */
+    internal var lingering = false
+    internal var lingerTimer = 0
+    internal var lingerGeneration = 0
+
     // Received chunks not yet released: buffer ids and lengths, a growing ring.
     private var ids = IntArray(16)
     private var lengths = IntArray(16)
@@ -49,6 +55,9 @@ class TcpConnection internal constructor(
     private var outSent = 0
     private var flushing = false
     private var writeFailed = false
+
+    // Output was sent since the last wait for input, so the peer may not have read it yet.
+    private var answered = false
     internal var sending = false
         private set
     private var writer: CancellableContinuation<Unit>? = null
@@ -76,7 +85,7 @@ class TcpConnection internal constructor(
     @PublishedApi
     internal fun inputReady(): Boolean {
         if (count > 0) return true
-        if (readError != 0) throw UringException("recv failed: errno $readError")
+        if (readError != 0) throw ioFailure("recv", readError)
         return false
     }
 
@@ -123,6 +132,7 @@ class TcpConnection internal constructor(
             writer = continuation
             sending = true
         } else {
+            answered = false
             stopReaderOnShutdown = stopOnShutdown
             reader = continuation
             reading = true
@@ -280,14 +290,26 @@ class TcpConnection internal constructor(
         sending = false
         writer = null
         outLength = 0
-        if (res <= 0 || !active) writeFailed = true
+        if (res <= 0 || !active) writeFailed = true else answered = true
         if (!active) return
-        val result = if (res > 0) Result.success(Unit) else Result.failure(UringException("send failed: result $res"))
+        val result = if (res > 0) Result.success(Unit) else Result.failure(ioFailure("send", -res))
         if (w == null) job.wake(result) else w.resumeWith(result)
     }
 
     private fun checkOwner() {
         check(currentProactor === proactor) { "TCP operations must run on the owning proactor" }
+    }
+
+    /** The ring is gone, so no completion will come: what waits for one fails. The connection's Job is cancelled. */
+    internal fun ringFailed() {
+        job.wake(Result.success(Unit))
+        for (waiting in listOf(reader, writer)) {
+            if (waiting?.isActive == true) waiting.resumeWithException(UringException("the ring has failed"))
+        }
+    }
+
+    internal fun shutdownOutput() {
+        syscall6(Linux.SYS_SHUTDOWN, fd.toLong(), Linux.SHUT_WR)
     }
 
     internal fun abort() {
@@ -296,10 +318,10 @@ class TcpConnection internal constructor(
 
     // --- Lifecycle --------------------------------------------------------------------------------------------
 
-    internal fun finish() {
+    internal fun finish(completed: Boolean) {
         done = true
         while (count > 0) release()
-        proactor.finished(this)
+        proactor.finished(this, linger = completed && answered && !eof && !sending && !writeFailed)
     }
 
     internal fun releaseBuffers() {

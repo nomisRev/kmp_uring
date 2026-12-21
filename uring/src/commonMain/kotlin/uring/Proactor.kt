@@ -30,9 +30,9 @@ import kotlinx.coroutines.launch
  * its `delay` and `withTimeout` (ring timeouts) and its children all run on this core. Other threads hand work in
  * through [dispatch], which wakes the ring through an eventfd.
  *
- * A coroutine that is dispatched here after the proactor has stopped is cancelled and ends on [Dispatchers.Default],
- * as with a closed executor of kotlinx.coroutines: a suspension in its cleanup is cancelled too. A connection's
- * handler and its children never get there, since the proactor stops after them.
+ * The proactor stops after its connections' handlers and their children, and waits for no other coroutine. One that is
+ * dispatched here later is cancelled, as with a closed executor of kotlinx.coroutines: a suspension in its cleanup is
+ * cancelled too. What is left of such coroutines runs on [Dispatchers.Default], one at a time.
  */
 @OptIn(InternalCoroutinesApi::class)
 class Proactor internal constructor(
@@ -51,6 +51,9 @@ class Proactor internal constructor(
     private val tasks = ArrayDeque<Runnable>()
     private val remote = AtomicReference<RemoteTask?>(null)
     private val sleeping = AtomicBoolean(false)
+
+    // Runs what this thread no longer does, and like it one task at a time.
+    private val afterwards = Dispatchers.Default.limitedParallelism(1)
     private val requested = AtomicInt(RUNNING)
     internal val closing: Boolean get() = requested.load() != RUNNING
     private var shutdown = RUNNING
@@ -67,7 +70,7 @@ class Proactor internal constructor(
     private val supervisor = SupervisorJob()
     // Uncaught launch exceptions would otherwise terminate Kotlin/Native.
     private val scope = CoroutineScope(this + supervisor + CoroutineExceptionHandler { _, cause ->
-        cause.printStackTrace()
+        if (cause !is PeerGoneException) cause.printStackTrace()
     })
     private var wakeArmed = false
     private var accepting = false
@@ -80,17 +83,35 @@ class Proactor internal constructor(
     internal var failure: Throwable? = null
         private set
 
-    internal fun start(stopAll: () -> Unit) {
-        startThread("uring-$index") {
-            try {
-                run()
-            } catch (cause: Throwable) {
-                failure = cause
-                stopAll()
-            } finally {
-                stopped.complete()
+    /** Completes when the ring takes connections, or when it never will: then [failure] or a stop is the reason. */
+    internal val ready = Job()
+
+    /** Serves the connections of [listener], which is this proactor's to close from here on. */
+    internal fun start(listener: Int, stopAll: () -> Unit) {
+        this.listener = listener
+        try {
+            startThread("uring-$index") {
+                try {
+                    run()
+                } catch (cause: Throwable) {
+                    failure = cause
+                    stopAll()
+                } finally {
+                    neverRuns()
+                }
             }
+        } catch (cause: Throwable) {
+            Linux.close(listener)
+            failure = cause
+            neverRuns()
+            stopAll()
         }
+    }
+
+    /** There is no thread, or no longer one: nobody has to wait for it. */
+    internal fun neverRuns() {
+        ready.complete()
+        stopped.complete()
     }
 
     internal fun shutdown(cancel: Boolean) {
@@ -106,13 +127,13 @@ class Proactor internal constructor(
             ring = Ring(config.ringEntries)
             buffers = BufferRing(ring, group = 0, count = config.recvBuffers, size = config.recvBufferSize)
             timespecs = Linux.allocate(MAX_TIMERS * 16L)
-            listener = Linux.listen(config.port, config.backlog)
             wakeBuffer = Linux.allocate(4096)
             wakeValue = wakeBuffer + 8
             putLong(wakeValue, 1)
             wakeFd = Linux.check(syscall6(Linux.SYS_EVENTFD2, 0, Linux.SOCK_CLOEXEC), "eventfd").toInt()
             armAccept()
             armWake()
+            ready.complete()
             loop()
         } finally {
             refuseWork()
@@ -133,25 +154,35 @@ class Proactor internal constructor(
     }
 
     /**
-     * From here on [post] refuses. A drained ring has nothing left but the timers of coroutines that are no children
-     * of a connection. A ring that failed also has handlers waiting for it: they are cancelled, and end elsewhere.
+     * From here on [post] refuses. A drained ring has nothing left but the work of coroutines that are no children of a
+     * connection. A ring that failed also has handlers waiting for it: they are cancelled. All of them end on
+     * [afterwards], and so does the code that their cancellation calls. This thread runs none of it any more.
+     *
+     * A task that was queued runs as it is, since it does not say whose it is: its coroutine is cancelled when it is
+     * dispatched again.
      */
     private fun refuseWork() {
         currentProactor = null
-        val late = inOrder(remote.exchange(CLOSED))
         for (c in connections) c?.done = true // its descriptor is about to be closed: nothing may use it
-        supervisor.cancel()
-        for (c in connections) c?.job?.wake(Result.success(Unit))
-        for (timer in timers) {
-            timer?.continuation?.cancel(rejection())
-            timer?.job?.cancel(rejection())
+        val late = inOrder(remote.exchange(CLOSED))
+        runAfterwards {
+            supervisor.cancel()
+            for (c in connections) c?.ringFailed()
+            for (timer in timers) {
+                timer?.continuation?.cancel(rejection())
+                timer?.job?.cancel(rejection())
+            }
         }
-        for (block in tasks) if (block !is OwnTask) Dispatchers.Default.dispatch(Dispatchers.Default, block)
+        for (block in tasks) runAfterwards(block)
         var task = late
         while (task != null) {
-            if (task.block !is OwnTask) Dispatchers.Default.dispatch(Dispatchers.Default, task.block)
+            runAfterwards(task.block)
             task = task.next
         }
+    }
+
+    private fun runAfterwards(block: Runnable) {
+        if (block !is OwnTask) afterwards.dispatch(afterwards, block)
     }
 
     private fun rejection() = CancellationException("The proactor has stopped")
@@ -168,8 +199,10 @@ class Proactor internal constructor(
             }
         }
         shutdown = next
-        if (next == CANCELLING) supervisor.cancel()
-        else {
+        if (next == CANCELLING) {
+            supervisor.cancel()
+            for (connection in connections) if (connection != null) endLinger(connection)
+        } else {
             supervisor.complete()
             for (connection in connections) connection?.drain()
         }
@@ -189,12 +222,11 @@ class Proactor internal constructor(
             takeRemote()
             buffers.publish()
             if (starved.isNotEmpty() && buffers.available > 0) {
-                for (c in starved) if (!c.done) armRecv(c)
+                for (c in starved) if (!c.done || c.lingering) armRecv(c)
                 starved.clear()
             }
-            if (shutdown != RUNNING && !accepting && active == 0 && supervisor.isCompleted && tasks.isEmpty()) {
-                // What was posted before this runs; what comes after is refused.
-                if (!remote.compareAndSet(null, CLOSED)) continue
+            // What is still queued belongs to detached coroutines. They can queue for ever, so nothing waits for them.
+            if (shutdown != RUNNING && !accepting && active == 0 && supervisor.isCompleted) {
                 // Complete the eventfd read before unmapping its destination.
                 wake()
                 while (wakeArmed) {
@@ -225,7 +257,7 @@ class Proactor internal constructor(
     override fun dispatch(context: CoroutineContext, block: Runnable) {
         if (post(block)) return
         context[Job]?.cancel(rejection())
-        Dispatchers.Default.dispatch(context, block)
+        afterwards.dispatch(context, block)
     }
 
     /** Queues [block] for this thread, or returns false when the proactor has stopped and will not run it. */
@@ -410,13 +442,35 @@ class Proactor internal constructor(
 
     private var connectionGeneration = 0
 
-    /** The handler is done: stop receiving, and free the connection after both terminal CQEs. */
-    internal fun finished(c: TcpConnection) {
-        if (c.recvArmed || c.sending) c.abort()
+    /**
+     * The handler is done: stop receiving, and free the connection after both terminal CQEs.
+     *
+     * With [linger] the peer may still be reading the last output. Closing a socket with unread input, or one that gets
+     * input later, resets the connection, and a reset can destroy what the peer has not read. So only our side is shut,
+     * and input is dropped until the peer closes too, or until [LINGER_MILLIS] have passed (RFC 9112, 9.6).
+     */
+    internal fun finished(c: TcpConnection, linger: Boolean) {
+        if (linger && shutdown != CANCELLING && (freeTimers.isNotEmpty() || timers.size < MAX_TIMERS)) {
+            c.lingering = true
+            c.lingerGeneration = ++timerGeneration
+            c.lingerTimer = addTimer(LINGER_MILLIS, Timer(null, OwnTask { endLinger(c) }, null, c.lingerGeneration))
+            c.shutdownOutput()
+        } else if (c.recvArmed || c.sending) c.abort()
         else release(c)
     }
 
+    private fun endLinger(c: TcpConnection) {
+        if (!c.lingering) return
+        c.lingering = false
+        cancelTimer(c.lingerTimer, c.lingerGeneration)
+        if (c.recvArmed) c.abort() else release(c)
+    }
+
     private fun release(c: TcpConnection) {
+        if (c.lingering) {
+            c.lingering = false
+            cancelTimer(c.lingerTimer, c.lingerGeneration)
+        }
         active--
         c.releaseBuffers()
         Linux.close(c.fd)
@@ -453,11 +507,11 @@ class Proactor internal constructor(
                 if (c == null) return
                 val more = flags and Uring.CQE_F_MORE != 0
                 c.recvArmed = more
-                if (c.done) {
+                if (c.done && !c.lingering) {
                     if (!more && !c.sending) release(c)
                     return
                 }
-                if (res > 0) {
+                if (res > 0 && !c.done) {
                     check(selected && res <= buffers.size)
                     c.received(id, res)
                 }
@@ -465,6 +519,7 @@ class Proactor internal constructor(
                 if (!more) when {
                     res == -Linux.ENOBUFS -> starved.add(c)
                     res > 0 || res == -Linux.EAGAIN || res == -Linux.EINTR -> armRecv(c)
+                    c.lingering -> release(c)
                     else -> c.endOfInput(res)
                 }
             }
@@ -502,6 +557,7 @@ class Proactor internal constructor(
         const val KIND_WAKE = 5
         const val KIND_IGNORE = 6
         const val MAX_TIMERS = 65536
+        const val LINGER_MILLIS = 2000L
 
         fun userData(kind: Int, slot: Int, generation: Int): Long =
             (kind.toLong() shl 56) or ((slot.toLong() and 0xFFFFFF) shl 32) or (generation.toLong() and 0xFFFFFFFFL)

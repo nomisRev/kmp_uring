@@ -10,6 +10,7 @@ internal object Linux {
     val SYS_SOCKET = nr(198, 41)
     val SYS_BIND = nr(200, 49)
     val SYS_LISTEN = nr(201, 50)
+    val SYS_GETSOCKNAME = nr(204, 51)
     val SYS_SETSOCKOPT = nr(208, 54)
     val SYS_SHUTDOWN = nr(210, 48)
     val SYS_CLOSE = nr(57, 3)
@@ -23,8 +24,12 @@ internal object Linux {
     const val EINTR = 4
     const val EAGAIN = 11
     const val EBUSY = 16
+    const val EPIPE = 32
     const val ETIME = 62
+    const val EADDRINUSE = 98
+    const val ECONNRESET = 104
     const val ENOBUFS = 105
+    const val ETIMEDOUT = 110
     const val ECANCELED = 125
 
     const val AF_INET = 2L
@@ -35,6 +40,7 @@ internal object Linux {
     const val SO_REUSEPORT = 15L
     const val IPPROTO_TCP = 6L
     const val TCP_NODELAY = 1L
+    const val SHUT_WR = 1L
     const val SHUT_RDWR = 2L
 
     const val PROT_RW = 3L
@@ -81,14 +87,47 @@ internal object Linux {
         }
     }
 
-    /** A TCP listener on every IPv4 address, with SO_REUSEPORT so that each ring has one of its own. */
-    fun listen(port: Int, backlog: Int): Int {
+    /**
+     * [count] TCP listeners on every IPv4 address, one for each ring, all on [port] or on the free port that 0 asks for.
+     * SO_REUSEPORT lets them share it, and would let another server of this user share it too. So a port is first
+     * bound without that option, which fails when somebody listens there.
+     */
+    fun listen(port: Int, backlog: Int, count: Int): IntArray {
+        if (count > 1 && port != 0) close(bind(port, shared = false))
+        val fds = IntArray(count) { -1 }
+        try {
+            var bound = port
+            for (i in 0 until count) {
+                fds[i] = bind(bound, shared = count > 1)
+                check(syscall6(SYS_LISTEN, fds[i].toLong(), backlog.toLong()), "listen")
+                bound = portOf(fds[i])
+            }
+        } catch (failure: Throwable) {
+            for (fd in fds) if (fd >= 0) close(fd)
+            throw failure
+        }
+        return fds
+    }
+
+    fun portOf(fd: Int): Int {
+        val scratch = allocate(4096)
+        try {
+            putInt(scratch, 16)
+            check(syscall6(SYS_GETSOCKNAME, fd.toLong(), scratch + 64, scratch), "getsockname")
+            return ((getByte(scratch + 66).toInt() and 0xFF) shl 8) or (getByte(scratch + 67).toInt() and 0xFF)
+        } finally {
+            free(scratch, 4096)
+        }
+    }
+
+    private fun bind(port: Int, shared: Boolean): Int {
         val fd = check(syscall6(SYS_SOCKET, AF_INET, SOCK_STREAM or SOCK_CLOEXEC, 0), "socket").toInt()
         var scratch = 0L
         try {
             scratch = allocate(4096)
             putInt(scratch, 1)
             for ([level, option] in listOf(SOL_SOCKET to SO_REUSEADDR, SOL_SOCKET to SO_REUSEPORT, IPPROTO_TCP to TCP_NODELAY)) {
+                if (option == SO_REUSEPORT && !shared) continue
                 check(syscall6(SYS_SETSOCKOPT, fd.toLong(), level, option, scratch, 4), "setsockopt")
             }
             val addr = scratch + 64
@@ -96,8 +135,9 @@ internal object Linux {
             putShort(addr + 2, (((port and 0xFF) shl 8) or ((port shr 8) and 0xFF)).toShort())
             putInt(addr + 4, 0)
             putLong(addr + 8, 0)
-            check(syscall6(SYS_BIND, fd.toLong(), addr, 16), "bind to port $port")
-            check(syscall6(SYS_LISTEN, fd.toLong(), backlog.toLong()), "listen")
+            val bound = syscall6(SYS_BIND, fd.toLong(), addr, 16)
+            if (bound == -EADDRINUSE.toLong()) throw PortTakenException("port $port is in use")
+            check(bound, "bind to port $port")
         } catch (failure: Throwable) {
             close(fd)
             throw failure
@@ -108,7 +148,21 @@ internal object Linux {
     }
 }
 
-class UringException(message: String) : RuntimeException(message)
+open class UringException(message: String) : RuntimeException(message)
+
+/** Somebody else listens on the port that a [Server] was to start on. */
+class PortTakenException(message: String) : UringException(message)
+
+/** The peer reset the connection or can no longer be reached. A handler that ends with it is not reported. */
+class PeerGoneException(message: String) : UringException(message)
+
+internal fun ioFailure(what: String, errno: Int): UringException {
+    val message = "$what failed: errno $errno"
+    return when (errno) {
+        Linux.ECONNRESET, Linux.EPIPE, Linux.ETIMEDOUT -> PeerGoneException(message)
+        else -> UringException(message)
+    }
+}
 
 /** Page-aligned native memory outside the heap, from mmap. */
 object NativeMemory {

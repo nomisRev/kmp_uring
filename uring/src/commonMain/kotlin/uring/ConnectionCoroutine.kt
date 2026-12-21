@@ -46,12 +46,12 @@ internal class ConnectionCoroutine(
         return true
     }
 
-    override fun onCompleted(value: Unit) = finish()
-    override fun onCancelled(cause: Throwable, handled: Boolean) = finish()
+    override fun onCompleted(value: Unit) = finish(completed = true)
+    override fun onCancelled(cause: Throwable, handled: Boolean) = finish(completed = false)
 
     // The last child may finish on another dispatcher.
-    private fun finish() {
-        if (currentProactor === owner) connection.finish()
-        else owner.post(Proactor.OwnTask { connection.finish() })
+    private fun finish(completed: Boolean) {
+        if (currentProactor === owner) connection.finish(completed)
+        else owner.post(Proactor.OwnTask { connection.finish(completed) })
     }
 }
