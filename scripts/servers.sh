@@ -6,7 +6,6 @@ server_cmd() {
   case "$1" in
     uring-native) echo "/app/uring-app/build/bin/linuxArm64/releaseExecutable/uring-app.kexe" ;;
     uring-jvm) echo "$jvm -jar /app/uring-app/build/libs/uring-app-all.jar" ;;
-    uring-jni) echo "$jvm -Djdk.util.jar.version=17 -jar /app/uring-app/build/libs/uring-app-all.jar" ;;
     kronos-native) echo "/app/kronos-app/build/bin/linuxArm64/releaseExecutable/kronos-app.kexe" ;;
     kronos-jvm) echo "$jvm -jar /app/kronos-app/build/libs/kronos-app-all.jar" ;;
     netty-epoll) echo "env TRANSPORT=epoll $jvm -jar /app/netty-app/build/libs/netty-app-all.jar" ;;

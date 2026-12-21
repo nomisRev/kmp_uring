@@ -31,15 +31,14 @@ throughput() {
     jq -er --arg name "$name" --arg s "$1" --arg r "$round" \
       '[$name,$s,$r,.rps,.p50_us,.p90_us,.p99_us,.p999_us,.max_us,.errors,.non2xx]|join(",")'
 }
-variants=(before panama jni)
+variants=(before after)
 for round in 1 2 3; do
-  for i in 0 1 2; do
-    name=${variants[$(((round-1+i)%3))]}
+  for i in 0 1; do
+    name=${variants[$(((round-1+i)%2))]}
     jar=/after.jar
     opts=()
     case "$name" in
       before) jar=/before.jar ;;
-      jni) opts=(-Djdk.util.jar.version=17) ;;
     esac
     taskset -c 0-3 java -Xmx512m --enable-native-access=ALL-UNNAMED "${opts[@]}" -jar "$jar" >/tmp/server.log 2>&1 &
     pid=$!
@@ -78,12 +77,12 @@ with open(sys.argv[1]) as f:
 
 print("# io_uring JVM comparison\n")
 print("Rates and latency percentiles are medians of three rounds. Ranges show the slowest and fastest rounds.")
-print("The baseline is the original Panama app. The updated JAR runs on the same JDK with default Panama or forced JNI.")
+print("The baseline is the original Panama app. The updated JAR runs on the same JDK.")
 print("The fixed-rate JSON client targets 60,000 requests/s with latency correction. Pipeline latency covers a batch of 16 requests.\n")
 print("| Workload | Version | req/s | req/s range | Δ req/s | p50 µs | p99 µs | Δ p99 | p99.9 µs | errors | non-2xx |")
 print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
 for scenario in ("plaintext", "json", "pipeline16", "fixed-json"):
-    for server in ("before", "panama", "jni"):
+    for server in ("before", "after"):
         group = [r for r in rows if r["scenario"] == scenario and r["server"] == server]
         assert sorted(r["round"] for r in group) == ["1", "2", "3"]
         def values(key):

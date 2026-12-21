@@ -49,8 +49,7 @@ a separate `wasi:http/proxy` component that lets the host handle HTTP.
 
 A KMP module (JVM, linuxX64, linuxArm64) using raw io_uring without liburing.
 
-- `Platform.kt` provides platform-specific syscalls, memory access and threads. The JVM uses JNI and Unsafe on
-  Java 17–21 and FFM on Java 22+. Kotlin/Native uses C interop.
+- `Platform.kt` provides platform-specific syscalls, memory access and threads. The JVM uses FFM (Java 22+). Kotlin/Native uses C interop.
 - `Linux.kt`: sockets, mmap and CPU affinity as system calls by number, for arm64 and x86-64.
 - `Ring.kt`: the ring with `SINGLE_ISSUER | DEFER_TASKRUN | SUBMIT_ALL`, a registered ring fd, and provided-buffer
   rings.

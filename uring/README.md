@@ -7,31 +7,19 @@ must allow setup, registration and enter. The library has no epoll fallback.
 
 ## Packaging
 
-Build with JDK 25 and Clang with LLD. Gradle checks the Kotlin/Native LLVM cache, then
-the system PATH. Use `-PuringClang=/path/to/clang` to select a toolchain explicitly.
-The small JNI shim builds for both architectures without target headers or liburing.
+Build with JDK 25; the JVM library runs on Java 22 and later.
 
 ```sh
 ./gradlew -PkotlinVersion=2.5.0 :uring:jvmJar :uring-app:jvmFatJar
-jar --validate --file uring/build/libs/uring-jvm.jar
 ```
-
-The JVM library is one [multi-release JAR](https://docs.oracle.com/en/java/javase/25/docs/specs/jar/jar.html#multi-release-jar-files).
-The VM selects the package-private `uring.Backend` when it loads the class.
-All Kotlin code and metadata are shared.
 
 | Runtime | System calls | Memory |
 | --- | --- | --- |
-| Java 17–21 | Bundled JNI shim calling libc | `sun.misc.Unsafe` from `jdk.unsupported` |
 | Java 22+ | [Final FFM API](https://openjdk.org/jeps/454) downcall to libc | MemorySegment and aligned VarHandles |
 | Kotlin/Native | C interop | Kotlin pointer loads and stores, C atomics for shared indices |
 
-The base backend extracts the appropriate shared object into `java.io.tmpdir`, loads
-it and unlinks it. The directory must permit loading shared libraries. On modern JVMs
-grant native access to the library, e.g. `--enable-native-access=ALL-UNNAMED` on the
-classpath. The benchmark fat JAR sets the equivalent manifest attribute. Preserve
-`Multi-Release: true` and `META-INF/versions/22` when shading. Exploded class directories
-use the base classes. Recompile consumers of the original inline FFM accessors.
+Grant native access, e.g. `--enable-native-access=ALL-UNNAMED` on the classpath. The benchmark
+fat JAR sets the equivalent manifest attribute.
 
 ## Ownership and cancellation
 
@@ -100,17 +88,15 @@ From the repository root, with Docker and the benchmark image available, run
 
 ```sh
 scripts/check-uring.sh
-EDGE="uring-native uring-jvm uring-jni" scripts/edge.sh
+EDGE="uring-native uring-jvm" scripts/edge.sh
 scripts/uring-allocations.sh                  # optional argument is an older app fat JAR
-SERVERS_TO_RUN="uring-jvm uring-jni" bench/run.sh
+SERVERS_TO_RUN="uring-jvm uring-native" bench/run.sh
 ```
 
-The checks boot the packaged code on Java 17 and 25. They cover CQ pressure, overlapping
+The checks boot the packaged code on Java 22 and 25. They cover CQ pressure, overlapping
 copies, bind failure, timeout cancellation, a stalled send, two receive buffers,
 dispatcher handoff, cancellation after a queued resume, graceful drain, escalation
-to cancellation, suspending finalizers and restart. The optional `uring-jni` benchmark caps
-multi-release lookup at 17 for the whole JVM. Forcing this on Java 25 produces an Unsafe
-deprecation warning. The default `uring-jvm` uses Panama there.
+to cancellation, suspending finalizers and restart.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine
