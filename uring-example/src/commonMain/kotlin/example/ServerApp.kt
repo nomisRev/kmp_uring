@@ -57,7 +57,8 @@ fun serverApp(timeout: Duration = 25.seconds, block: suspend ServerAppScope.() -
 
 /**
  * The first `SIGINT` or `SIGTERM` stops the app, and the ones after it do nothing. On Native the handler of SuspendApp
- * never returns, so each further signal would take one more thread away, until none is left to finish the shutdown.
+ * never returns, so each further signal would hold one more thread. Once that is the thread of the garbage collector, a
+ * shutdown that needs a collection hangs.
  */
 internal expect fun ignoreFurtherSignals()
 

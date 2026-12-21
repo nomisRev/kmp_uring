@@ -8,7 +8,7 @@ What `serverApp` and `uringServer` add to `SuspendApp`:
 
 * A server that fails ends the app. Without it the process lives on and serves nobody.
 * Only the first `SIGINT` or `SIGTERM` counts. On Native the handler of SuspendApp 2.4.0 never returns, so each further
-  signal takes one more thread away, that of the garbage collector included, and the shutdown hangs.
+  signal holds one more thread. Once that is the thread of the garbage collector, a shutdown that needs a collection hangs.
 * A signal while the app starts does not open the server afterwards.
 * What a release fails with after a signal is printed. SuspendApp adds it to a cancellation that nobody prints.
 
