@@ -6,9 +6,10 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -49,12 +50,13 @@ private val PORT_WAIT = 1.seconds
  *   |                                                            |
  *   | every ring takes connections                               |
  *   v                                                            |
- *  RUNNING --- cancel(), or a ring fails -------+                |
+ *  RUNNING --- a ring fails --------------------+                |
  *   |                                           |                |
- *   | stop() or complete()                      |                |
+ *   | stop()                                    |                |
  *   v                                           v                |
  *  DRAINING -- the grace period is over, --> CANCELLING          |
- *   |          cancel(), or a ring fails        |                |
+ *   |          stop() is cancelled, or a ring   |                |
+ *   |          fails                            |                |
  *   |                                           |                |
  *   | all handlers have ended                   | all have ended |
  *   v                                           v                |
@@ -80,7 +82,7 @@ private val PORT_WAIT = 1.seconds
  *
  *  0s                       5s                       10s
  *  |------- DRAINING -------|------ CANCELLING ------|
- *  complete()               cancel()                 returns false: a handler still runs.
+ *                                                    returns false: a handler still runs.
  *                                                    The server stays in CANCELLING until it ends.
  *  returns true as soon as the server is STOPPED
  * ```
@@ -117,10 +119,10 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
 
     /**
      * Returns when the server listens and every ring takes connections. Throws when the port stays taken for a second, a
-     * [PortTakenException], or when a ring cannot be set up, and then nothing is left running. Blocks the calling thread
-     * for as long as that takes.
+     * [PortTakenException], or when a ring cannot be set up. When it throws, or its caller is cancelled, nothing is
+     * left running.
      */
-    fun start(): Server = apply {
+    suspend fun start(): Server = apply {
         check(started.compareAndSet(false, true)) { "a server starts once" }
         try {
             val listeners = listen()
@@ -131,24 +133,26 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
             throw failure
         }
         try {
-            runBlocking { proactors.map { it.ready }.joinAll() }
-        } catch (interrupted: Throwable) {
+            proactors.map { it.ready }.joinAll()
+            throwFailure()
+        } catch (failure: Throwable) {
+            // The caller gets no server to stop, so nothing may be left running.
             cancel()
-            throw interrupted
+            withContext(NonCancellable) { awaitStopped() }
+            throw failure
         }
-        if (proactors.any { it.failure != null }) runBlocking { join() }
     }
 
     // The kernel takes a ring down after its process has ended, and the listener with it. So a server that is started
     // again at once finds its port taken by the one before it, for some milliseconds.
-    private fun listen(): IntArray {
+    private suspend fun listen(): IntArray {
         val begin = TimeSource.Monotonic.markNow()
         while (true) {
             try {
                 return Linux.listen(config.port, config.backlog, config.threads)
             } catch (taken: PortTakenException) {
                 if (begin.elapsedNow() >= PORT_WAIT) throw taken
-                runBlocking { delay(10.milliseconds) }
+                delay(10.milliseconds)
             }
         }
     }
@@ -172,7 +176,10 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
      * Returns false when a handler still runs at [timeout], which takes one that blocks or refuses cancellation. The
      * server then goes on stopping, and another [stop] or [join] waits for it. Its thread keeps a JVM alive, so a process
      * that does not want to wait has to exit explicitly. Throws what a proactor failed with.
-     * A caller that is cancelled while it waits cancels the handlers. Call it outside the handlers: it waits for them.
+     *
+     * Cancelling the caller during the grace period cancels the handlers at once, and so does a second [stop] with none.
+     * With `gracePeriod = Duration.INFINITE` the handlers have all the time they need. Call it outside the handlers: it
+     * waits for them.
      */
     suspend fun stop(gracePeriod: Duration = 5.seconds, timeout: Duration = gracePeriod + 5.seconds): Boolean {
         require(gracePeriod >= Duration.ZERO && timeout >= gracePeriod) { "0 <= gracePeriod <= timeout" }
@@ -198,9 +205,9 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
         proactors.firstNotNullOfOrNull { it.failure }?.let { throw it }
     }
 
-    /** Stop accepting connections and let existing handlers finish. [cancel] can interrupt a drain. */
-    fun complete() = proactors.forEach { it.shutdown(cancel = false) }
+    /** To DRAINING, without waiting for it. */
+    internal fun complete() = proactors.forEach { it.shutdown(cancel = false) }
 
-    /** Stop accepting connections and request cooperative cancellation of existing handlers. */
-    fun cancel() = proactors.forEach { it.shutdown(cancel = true) }
+    /** To CANCELLING, without waiting for it. */
+    internal fun cancel() = proactors.forEach { it.shutdown(cancel = true) }
 }

@@ -28,7 +28,7 @@ private data class User(val id: Int, val name: String)
 
 private fun lookup(id: Int): User? = if (id == 42) User(42, "Ada") else null
 
-fun main() {
+fun main() = runBlocking {
     val threads = env("THREADS")?.toInt() ?: 4
     val config = UringConfig(
         port = env("PORT")?.toInt() ?: 8080,
@@ -59,5 +59,5 @@ fun main() {
         }
     }.start()
     println("uring: $threads proactors on :${config.port}")
-    runBlocking { server.join() }
+    server.join()
 }

@@ -1,6 +1,8 @@
 package uring
 
 import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
+import java.io.IOException
 import java.io.PrintStream
 import java.net.ConnectException
 import java.net.ServerSocket
@@ -11,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.coroutines.ContinuationInterceptor
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.measureTime
@@ -71,7 +74,7 @@ fun main() {
     ServerSocket(0).use { occupied ->
         for (threads in 1..2) {
             val server = Server(UringConfig(port = occupied.localPort, threads = threads, recvBuffers = 2)) {}
-            check(runCatching { server.start() }.exceptionOrNull() is PortTakenException)
+            check(runCatching { server.started() }.exceptionOrNull() is PortTakenException)
             runBlocking { server.join() } // nothing is left running
         }
     }
@@ -136,7 +139,7 @@ fun main() {
             } catch (e: Exception) {
                 if (e !is java.util.concurrent.CancellationException) failed.set(e)
             }
-        }.start()
+        }.started()
         try {
             connect().use { socket ->
                 check(socket.getInputStream().read() == 42)
@@ -195,7 +198,7 @@ fun main() {
                 idle.countDown()
                 if (!c.receive(stopOnShutdown = true)) finalized.incrementAndGet()
             }
-        }.start()
+        }.started()
         connect().use { active ->
             check(entered.await(5, TimeUnit.SECONDS))
             connect().use { keepAlive ->
@@ -228,7 +231,7 @@ fun main() {
                 cancelled.countDown()
                 throw e
             }
-        }.start()
+        }.started()
         connect().use {
             check(cancelled.await(5, TimeUnit.SECONDS))
             server.complete()
@@ -251,7 +254,7 @@ fun main() {
                 cancelled.countDown()
                 throw e
             }
-        }.start()
+        }.started()
         connect().use {
             check(parked.await(5, TimeUnit.SECONDS))
             job.get().cancel()
@@ -280,7 +283,7 @@ fun main() {
                 cancelled.incrementAndGet()
                 throw e
             }
-        }.start()
+        }.started()
         connect().use { socket ->
             check(entered.await(5, TimeUnit.SECONDS))
             runBlocking {
@@ -311,7 +314,7 @@ fun main() {
         check(server.stop())
         check(server.stop(1.seconds, 1.seconds)) // again
         runBlocking { server.join() }
-        check(runCatching { server.start() }.isFailure)
+        check(runCatching { server.started() }.isFailure)
     }
     graceIsAllThereIs()
     lingering()
@@ -345,7 +348,7 @@ fun main() {
             } finally {
                 ended.countDown()
             }
-        }.start()
+        }.started()
         connect().use {
             check(entered.await(5, TimeUnit.SECONDS))
             if (fails) {
@@ -368,7 +371,7 @@ fun main() {
     // Work posted from other threads while the proactor stops either runs or is cancelled.
     repeat(50) {
         val dispatcher = CompletableDeferred<ContinuationInterceptor>()
-        val server = Server(config) { dispatcher.complete(currentCoroutineContext()[ContinuationInterceptor]!!) }.start()
+        val server = Server(config) { dispatcher.complete(currentCoroutineContext()[ContinuationInterceptor]!!) }.started()
         connect().close()
         runBlocking {
             val scope = CoroutineScope(dispatcher.await())
@@ -382,6 +385,9 @@ fun main() {
     busyDetached(fails = false)
     busyDetached(fails = true)
     failsUnderNonCancellable()
+    endlessGrace()
+    startThatFails()
+    startThatIsCancelled()
     println("Linux checks passed")
 }
 
@@ -393,12 +399,12 @@ private fun Server.connect() = Socket("127.0.0.1", port).apply { soTimeout = 500
 // start: it listens when it returns, all rings on the one free port, which nobody can then take as well.
 private fun starting() {
     for (threads in 1..3) {
-        val server = server(threads) { it.write(byteArrayOf(42)); it.flush() }.start()
+        val server = server(threads) { it.write(byteArrayOf(42)); it.flush() }.started()
         check(server.port != 0)
         repeat(20) { server.connect().use { check(it.getInputStream().read() == 42) } }
         for (others in 1..2) {
             val second = Server(UringConfig(port = server.port, threads = others)) {}
-            check(runCatching { second.start() }.exceptionOrNull() is PortTakenException) { "$threads and $others" }
+            check(runCatching { second.started() }.exceptionOrNull() is PortTakenException) { "$threads and $others" }
         }
         runBlocking { check(server.stop(1.seconds, 5.seconds)) }
     }
@@ -408,7 +414,7 @@ private fun starting() {
 private fun waitsForThePort() {
     val occupied = ServerSocket(0)
     val giver = thread { Thread.sleep(200); occupied.close() }
-    val server = Server(UringConfig(port = occupied.localPort, threads = 2)) {}.start()
+    val server = Server(UringConfig(port = occupied.localPort, threads = 2)) {}.started()
     giver.join()
     runBlocking { check(server.stop(1.seconds, 5.seconds)) }
 }
@@ -423,7 +429,7 @@ private fun graceIsAllThereIs() {
         } finally {
             withContext(NonCancellable) { delay(50) }
         }
-    }.start()
+    }.started()
     server.connect().use {
         check(entered.await(5, TimeUnit.SECONDS))
         runBlocking {
@@ -436,7 +442,7 @@ private fun graceIsAllThereIs() {
 // After its last output a connection waits for the peer to close, but not for ever, and not once the grace is over.
 private fun lingering() {
     for ((grace, expected) in listOf(5.seconds to 1.seconds..4.seconds, 100.milliseconds to 90.milliseconds..900.milliseconds)) {
-        val server = server { it.write(byteArrayOf(42)); it.flush() }.start()
+        val server = server { it.write(byteArrayOf(42)); it.flush() }.started()
         server.connect().use { socket ->
             check(socket.getInputStream().read() == 42)
             check(socket.getInputStream().read() == -1)
@@ -461,7 +467,7 @@ private fun clientResets() {
                 ended.countDown()
                 throw gone
             }
-        }.start()
+        }.started()
         repeat(20) {
             val left = ended.count
             server.connect().apply { setSoLinger(true, 0); Thread.sleep(5); close() }
@@ -494,7 +500,7 @@ private fun busyDetached(fails: Boolean) {
                 }
             }
         })
-    }.start()
+    }.started()
     server.connect().close()
     runBlocking {
         val detached = jobs.await()
@@ -526,7 +532,7 @@ private fun failsUnderNonCancellable() {
             } finally {
                 ended.countDown()
             }
-        }.start()
+        }.started()
         server.connect().use {
             check(entered.await(5, TimeUnit.SECONDS))
             Thread.sleep(50)
@@ -537,4 +543,82 @@ private fun failsUnderNonCancellable() {
     }
 }
 
+// An infinite grace period waits for the handlers, until the stop is cancelled or another one gives no grace.
+private fun endlessGrace() {
+    for (end in listOf("handler ends", "stop is cancelled", "second stop")) {
+        val entered = CountDownLatch(1)
+        val release = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val server = server {
+            entered.countDown()
+            try {
+                release.await()
+            } catch (e: CancellationException) {
+                cancelled.complete(Unit)
+                throw e
+            }
+        }.started()
+        server.connect().use {
+            check(entered.await(5, TimeUnit.SECONDS))
+            runBlocking {
+                val stop = launch(start = CoroutineStart.UNDISPATCHED) { check(server.stop(Duration.INFINITE)) }
+                delay(100)
+                check(stop.isActive && !cancelled.isCompleted) { end }
+                when (end) {
+                    "handler ends" -> release.complete(Unit)
+                    "stop is cancelled" -> stop.cancel()
+                    else -> check(server.stop(Duration.ZERO, 3.seconds))
+                }
+                check(withTimeoutOrNull(3.seconds) { stop.join(); server.join() } != null) { end }
+                check(cancelled.isCompleted == (end != "handler ends")) { end }
+            }
+        }
+    }
+}
+
+/** Whether [Server.join] has nothing to wait for. */
+private fun Server.hasStopped(): Boolean = runBlocking {
+    val join = launch(start = CoroutineStart.UNDISPATCHED) { runCatching { join() } }
+    join.isCompleted.also { join.cancel() }
+}
+
+// The rings that did start have ended when start throws because another one could not.
+private fun startThatFails() {
+    var failed = 0
+    repeat(10) {
+        for (free in 5..14) {
+            val server = Server(UringConfig(port = 0, threads = 4)) {}
+            val held = ArrayList<FileInputStream>()
+            val (result, stopped) = try {
+                try {
+                    while (true) held += FileInputStream("/dev/null")
+                } catch (_: IOException) {
+                }
+                repeat(free) { held.removeLast().close() }
+                runCatching { server.started() } to server.hasStopped()
+            } finally {
+                held.forEach { it.close() }
+            }
+            if (result.isFailure) {
+                failed++
+                check(stopped) { "rings still run, with $free descriptors" }
+            } else runBlocking { check(server.stop()) }
+        }
+    }
+    check(failed > 0) { "no start failed: run this with a low limit for open files" }
+}
+
+private fun startThatIsCancelled() = runBlocking {
+    repeat(50) {
+        val server = Server(UringConfig(port = 0, threads = 4)) {}
+        val start = launch(start = CoroutineStart.UNDISPATCHED) { server.start() }
+        start.cancel()
+        start.join()
+        check(start.isCancelled && server.hasStopped())
+        check(server.stop())
+    }
+}
+
 private fun connectOnce(port: Int) = Socket("127.0.0.1", port).close()
+
+private fun Server.started() = runBlocking { start() }

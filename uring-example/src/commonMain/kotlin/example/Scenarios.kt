@@ -86,7 +86,7 @@ fun main() = serverApp(timeout = millis("APP_TIMEOUT") ?: 25.seconds) {
             request.at("/throw") -> error("handler failed on purpose")
             request.at("/complete") -> {
                 ok("bye")
-                server.complete()
+                background.launch { server.stop() }
             }
             request.at("/exit/") -> exitNow(request.number("/exit/"))
             else -> response.respond(404, null, ByteArray(0))

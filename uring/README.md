@@ -39,26 +39,27 @@ fat JAR sets the equivalent manifest attribute.
   (`port = 0` asks for any free one, the same for all rings). It throws when a ring cannot
   be set up, or when the port stays taken for a second. The kernel closes the listener of a
   killed process a little late, so a restart has to wait for it.
-* `Server.stop(gracePeriod, timeout)` is the graceful stop: `complete()`, then `cancel()` for
-  the handlers left after `gracePeriod`, then a wait for them to end. `timeout` bounds the
+* `Server.stop(gracePeriod, timeout)` is the graceful stop: it lets the handlers finish, cancels
+  the ones left after `gracePeriod`, then waits for them to end. `timeout` bounds the
   whole of it, and `stop` returns false when a handler still runs by then. Leave some time
   between the two for cancelled handlers to end in. It suspends; call it outside the handlers.
 * A handler that returns after sending output shuts only our side of the connection. Input is
   dropped until the peer closes, for at most two seconds, since closing at once can reset the
   connection and cut off output the peer has not read (RFC 9112, 9.6). A stop waits for this
-  within its grace period; `cancel()` ends it.
+  within its grace period, and cancels it after that.
 * A handler that ends with a `PeerGoneException` (reset, broken pipe) is not reported.
-* `Server.complete()` stops accepting and lets existing handlers finish. HTTP stops
+* During the grace period nothing is accepted and existing handlers finish. HTTP stops
   waiting for requests and closes idle keep-alive connections. The next response says
   `Connection: close` and no request is taken after it (RFC 9112, 9.6); one that arrived
   behind a response without it is still answered. TCP protocols can use
   `receive(stopOnShutdown = true)` at their request boundary: it delivers what has
   arrived, then returns false. A plain `receive()`
-  can keep the server open indefinitely.
-* `Server.cancel()` requests cooperative cancellation, including during a drain.
+  holds the server up until the grace period is over.
+* Cancelling the coroutine that is in `stop` ends the grace period at once, and so does a
+  second `stop(Duration.ZERO)`. Handlers are cancelled cooperatively.
   Use `withContext(NonCancellable)` for suspending cleanup
   in a cancelled handler's `finally` block.
-* After either operation call `Server.stop()` or `Server.join()`. Both suspend until
+* `Server.join()` only waits: it is how an app learns that a ring failed. It and `stop` suspend until
   handlers, attached children, and ring cleanup finish. Detached work is outside
   this guarantee. A fatal ring error is reported by both and may prevent cleanup.
   Mappings still in use by the kernel are then retained until process exit.

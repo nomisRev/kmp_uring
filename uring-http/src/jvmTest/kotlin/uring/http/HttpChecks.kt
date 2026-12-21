@@ -38,7 +38,7 @@ fun main() {
         go.await()
     }
 
-    val server = Server(UringConfig(port = PORT)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.start()
+    val server = Server(UringConfig(port = PORT)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.started()
     connect().use { idle ->
         idle.send(GET)
         check(String(idle.getInputStream().readNBytes(KEPT.length)) == KEPT)
@@ -60,7 +60,7 @@ private fun splitHeads() {
     for (size in listOf(64, 128, 8192)) {
         val server = Server(UringConfig(port = 0, recvBufferSize = size, recvBuffers = 16)) {
             it.serveHttp { request, response -> response.respond(200, null, request.header(X)!!.encodeToByteArray()) }
-        }.start()
+        }.started()
         for (count in listOf(1, 500, 5000)) Socket("127.0.0.1", server.port).use { socket ->
             socket.soTimeout = 5000
             val writer = thread {
@@ -88,7 +88,7 @@ private fun splitHeads() {
 
 // Field lines of one name are one list (RFC 9110, 5.3), and `close` in it wins (RFC 9112, 9.3).
 private fun connectionField() {
-    val server = Server(UringConfig(port = 0)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.start()
+    val server = Server(UringConfig(port = 0)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.started()
     for (lines in listOf("Connection: close\r\nConnection: keep-alive", "Connection: keep-alive\r\nConnection: close", "Connection: close, keep-alive")) {
         for (version in 0..1) Socket("127.0.0.1", server.port).use {
             it.soTimeout = 5000
@@ -113,7 +113,7 @@ private fun lastResponseIsWhole() {
                 while (stops && !it.isClosing) delay(1)
                 response.respond(200, null, body)
             }
-        }.start()
+        }.started()
         Socket().use { socket ->
             socket.receiveBufferSize = 65536
             socket.soTimeout = 5000
@@ -158,7 +158,7 @@ private fun stopping(
     val server = Server(UringConfig(port = PORT)) { c ->
         closing.complete(c)
         c.serveHttp { request, response -> handler(request, response, entered, go) }
-    }.start()
+    }.started()
     connect().use { socket ->
         socket.send(requests)
         check(entered.await(5, TimeUnit.SECONDS))
@@ -188,3 +188,5 @@ private fun connect(): Socket {
 
 private fun Socket.send(text: String) = getOutputStream().write(text.encodeToByteArray())
 private fun Socket.rest(): String = String(getInputStream().readAllBytes())
+
+private fun Server.started() = runBlocking { start() }
