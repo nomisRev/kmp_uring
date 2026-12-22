@@ -6,6 +6,7 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -51,10 +52,19 @@ class Proactor internal constructor(
     private val tlsHandler: suspend (TcpConnection) -> Unit = { it.serveTls(tls!!, handler) }
 
     // One page for what the kernel reads or writes on the side: the eventfd's read (0) and write (8) values, the
-    // timespec of an accept retry (16) and the result of an ioctl (32). OpenSSL writes the ALPN choice at 48.
+    // timespec of an accept retry (16) and the result of an ioctl (32). OpenSSL writes the ALPN choice at 48. The
+    // timespec of the deadline check is at 64.
     private var scratch = 0L
     private var wakeValue = 0L
     private var acceptRetry = 0L
+    private var deadlineCheck = 0L
+
+    // The ring's clock, in milliseconds: read once per turn of the loop, after the wait.
+    private val start = TimeSource.Monotonic.markNow()
+    internal var now = 0L
+        private set
+    private val sendTimeout = config.sendTimeout.inWholeMilliseconds
+    private var checkingDeadlines = false
 
     private val onThread: Boolean get() = currentProactor === this
 
@@ -144,6 +154,10 @@ class Proactor internal constructor(
             putLong(wakeValue, 1)
             acceptRetry = scratch + 16
             putLong(acceptRetry + 8, ACCEPT_RETRY_MILLIS * 1_000_000)
+            deadlineCheck = scratch + 64
+            putLong(deadlineCheck, DEADLINE_CHECK_MILLIS / 1000)
+            putLong(deadlineCheck + 8, DEADLINE_CHECK_MILLIS % 1000 * 1_000_000)
+            now = start.elapsedNow().inWholeMilliseconds
             wakeFd = Linux.check(syscall6(Linux.SYS_EVENTFD2, 0, Linux.SOCK_CLOEXEC), "eventfd").toInt()
             armAccept()
             armWake()
@@ -262,6 +276,7 @@ class Proactor internal constructor(
             }
             ring.enter(if (tasks.isEmpty()) 1 else 0)
             sleeping.store(false)
+            now = start.elapsedNow().inWholeMilliseconds
             ring.drain(::complete)
         }
     }
@@ -465,6 +480,8 @@ class Proactor internal constructor(
     }
 
     internal fun send(c: TcpConnection, address: Long, length: Int) {
+        // Each send is progress: the one before it has completed.
+        c.sendDeadline = deadline(sendTimeout)
         val sqe = ring.prepare(Uring.OP_SEND, c.fd, userData(KIND_SEND, c.slot, c.generation))
         putLong(sqe + 16, address)
         putInt(sqe + 24, length)
@@ -488,6 +505,7 @@ class Proactor internal constructor(
         val c = TcpConnection(this, fd, slot, ++connectionGeneration and 0x7FFFFFFF, scope.coroutineContext)
         connections[slot] = c
         active++
+        if (!checkingDeadlines) checkDeadlines()
         armRecv(c)
         c.job.start(CoroutineStart.UNDISPATCHED, c, if (tls == null) handler else tlsHandler)
     }
@@ -511,6 +529,35 @@ class Proactor internal constructor(
             if (!c.recvArmed) armRecv(c)
         } else if (c.recvArmed || c.sending) c.abort()
         else release(c)
+    }
+
+    // --- Deadlines -------------------------------------------------------------------------------------------
+
+    /** The time on the ring's clock [millis] from now, or [Long.MAX_VALUE] for never. */
+    internal fun deadline(millis: Long): Long = if (millis >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + millis
+
+    // While there are connections, every DEADLINE_CHECK_MILLIS, with a timeout of its own: setting a deadline is then
+    // only a write, and so is moving it.
+    private fun checkDeadlines() {
+        val sqe = ring.prepare(Uring.OP_TIMEOUT, -1, userData(KIND_DEADLINES, 0, 0))
+        putLong(sqe + 16, deadlineCheck)
+        putInt(sqe + 24, 1)
+        checkingDeadlines = true
+    }
+
+    // What has waited too long ends: input past its deadline, a send that made no progress for UringConfig.sendTimeout.
+    private fun deadlinesChecked() {
+        checkingDeadlines = false
+        for (i in 0 until connections.size) {
+            val c = connections[i] ?: continue
+            if (c.done) continue
+            if (c.inputDeadline <= now) c.expireInput()
+            if (c.sending && c.sendDeadline <= now) {
+                c.sendDeadline = Long.MAX_VALUE
+                c.abort()
+            }
+        }
+        if (active > 0) checkDeadlines()
     }
 
     /** [c]'s handshake ends after [millis]; false when no timer is free. */
@@ -591,6 +638,7 @@ class Proactor internal constructor(
             }
             KIND_TIMER -> timerFired(slot, generation, res)
             KIND_ACCEPT_RETRY -> armAccept()
+            KIND_DEADLINES -> deadlinesChecked()
             KIND_WAKE -> {
                 check(res == 8) { "eventfd read failed: $res" }
                 armWake()
@@ -619,9 +667,11 @@ class Proactor internal constructor(
         const val KIND_WAKE = 5
         const val KIND_IGNORE = 6
         const val KIND_ACCEPT_RETRY = 7
+        const val KIND_DEADLINES = 8
         const val MAX_TIMERS = 65536
         const val LINGER_MILLIS = 2000L
         const val ACCEPT_RETRY_MILLIS = 10L
+        const val DEADLINE_CHECK_MILLIS = 250L
 
         fun userData(kind: Int, slot: Int, generation: Int): Long =
             (kind.toLong() shl 56) or ((slot.toLong() and 0xFFFFFF) shl 32) or (generation.toLong() and 0xFFFFFFFFL)

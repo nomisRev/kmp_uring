@@ -82,6 +82,13 @@ they end. `Server.stop()` sends GOAWAY and lets the streams already started fini
 146 of 147. The one failure sends an HTTP/1.1-like line instead of the preface and expects an HTTP/2 GOAWAY; this
 port answers it as HTTP/1.1, with 400. No Upgrade from HTTP/1.1, push or priorities.
 
+A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head
+has not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60
+seconds after the last response. HTTP/2 counts those 60 seconds while no handler runs and no DATA goes out, so a request
+left open or a flow-control window kept shut does not hold the connection either, and a GOAWAY ends it. A handler takes
+as long as it takes. `UringConfig.sendTimeout` (60 seconds) ends a connection whose output makes no progress, as to a
+client that reads nothing, which also gives back the buffers it held.
+
 With `TLS_CERT` and `TLS_KEY`, PEM files, the app serves HTTPS on a second port, `TLS_PORT` (8443): HTTP/2 or HTTP/1.1
 as ALPN agrees, with the same handler. TLS is the system's OpenSSL 3 (`libssl.so.3`), loaded when a server with
 `UringConfig.tls` starts: through FFM on the JVM, dlopen on Native, so neither build links it. Records are encrypted and

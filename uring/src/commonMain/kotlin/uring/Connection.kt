@@ -7,6 +7,7 @@ import kotlin.coroutines.intrinsics.intercepted
 import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.time.Duration
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -18,6 +19,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
  * and [chunkLength] show it where it lies, and [release] hands the buffer back. Nothing is copied on the way.
  *
  * Writing: [write] stages bytes in the native write buffer. [flush] retries partial sends.
+ *
+ * Deadlines: [setInputDeadline] ends a wait for input that takes too long, as for a request that does not come, and
+ * [UringConfig.sendTimeout] a send that makes no progress.
  *
  * On a server with [UringConfig.tls] the handler starts after the handshake, and sees plaintext: a chunk is a record's
  * worth, decrypted into a buffer of the ring's, and [flush] encrypts. When the handler returns, close_notify is sent.
@@ -42,6 +46,14 @@ class TcpConnection internal constructor(
     internal var timer = 0
     internal var timerGeneration = 0
     private var handshaking = false
+
+    // On the ring's clock (Proactor.now): when input ends, and when the send under way must have completed.
+    internal var inputDeadline = Long.MAX_VALUE
+    internal var sendDeadline = Long.MAX_VALUE
+
+    /** The input deadline has passed: [receive] returns false, and does from now on. */
+    var inputExpired: Boolean = false
+        private set
 
     // Received chunks not yet released: buffer ids and lengths, a growing ring. An id below 0 is a chunk copied out of
     // the pool, at offset -1 - id of the spill.
@@ -91,12 +103,15 @@ class TcpConnection internal constructor(
     /** Waits for input: true with a chunk at [chunkAddress], false once the peer has closed and all is read. */
     suspend inline fun receive(): Boolean = receive(stopOnShutdown = false)
 
-    /** With [stopOnShutdown], a wait for the next request also ends on [Server.complete]. What has arrived is still read. */
+    /**
+     * With [stopOnShutdown], a wait for the next request also ends on [Server.complete]. What has arrived is still read.
+     * Once the input deadline has passed ([setInputDeadline]), false, though input may have arrived.
+     */
     suspend inline fun receive(stopOnShutdown: Boolean): Boolean {
         if (needsInput()) {
             // Over TLS, what arrived may not complete a record.
             do {
-                if (stopOnShutdown && isClosing) return false
+                if (stopOnShutdown && isClosing || inputExpired) return false
                 try {
                     awaitIo(write = false, stopOnShutdown)
                 } finally {
@@ -104,8 +119,25 @@ class TcpConnection internal constructor(
                 }
             } while (needsMoreInput())
         }
-        if (stopOnShutdown && isClosing && !hasMoreInput) return false
+        if (stopOnShutdown && isClosing && !hasMoreInput || inputExpired) return false
         return inputReady()
+    }
+
+    /**
+     * Input ends [after] from now, unless this is called again first: a wait for it then ends, [receive] returns false
+     * from then on, as when the peer has closed, and [inputExpired] says why. Output can still be sent. [Duration.INFINITE]
+     * removes the deadline. Checked four times a second, so it passes up to a quarter of a second late. Setting one is a
+     * write to a field, cheap enough for every request.
+     */
+    fun setInputDeadline(after: Duration) {
+        checkOwner()
+        inputDeadline = proactor.deadline(after.inWholeMilliseconds)
+    }
+
+    internal fun expireInput() {
+        inputDeadline = Long.MAX_VALUE
+        inputExpired = true
+        wakeReader()
     }
 
     /** The server has requested shutdown. Finish the current request before returning from the handler. */

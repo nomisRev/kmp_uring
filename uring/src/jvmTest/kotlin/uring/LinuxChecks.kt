@@ -20,6 +20,7 @@ import kotlin.coroutines.ContinuationInterceptor
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlin.time.measureTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -402,6 +403,7 @@ fun main() {
     oneServerPerPort()
     lastOutputAfterAWait()
     largeOutputIsNotKept()
+    deadlines()
     acceptsWithoutTimers()
     applicationTaskFails()
     stopsAnotherServer()
@@ -799,6 +801,78 @@ private fun largeOutputIsNotKept() {
         check(grown < 128) { "4 kept connections that sent 64 MiB each hold $grown MiB" }
     } finally {
         sockets.forEach { it.close() }
+    }
+    runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+}
+
+// An input deadline ends a wait for input, and output still goes out; one that is removed does not. A send that makes
+// no progress for UringConfig.sendTimeout ends its connection, and one that does, however long it takes, does not.
+private fun deadlines() {
+    val stalled = CompletableDeferred<Pair<Throwable?, Duration>>()
+    val steady = CompletableDeferred<Pair<Throwable?, Duration>>()
+    var index = 0
+    val config = UringConfig(port = 0, ringEntries = 64, recvBuffers = 32, recvBufferSize = 128, sendTimeout = 1.seconds)
+    val server = Server(config) { c ->
+        val start = TimeSource.Monotonic.markNow()
+        when (++index) {
+            1 -> {
+                c.setInputDeadline(300.milliseconds)
+                val received = c.receive()
+                val waited = start.elapsedNow()
+                val again = c.receive()
+                val failure = when {
+                    received || again || !c.inputExpired -> "input after its deadline"
+                    waited < 250.milliseconds || waited > 3.seconds -> "the deadline passed after $waited"
+                    else -> "ok"
+                }
+                c.write(failure.encodeToByteArray())
+                c.flush()
+            }
+            2 -> {
+                c.setInputDeadline(200.milliseconds)
+                c.setInputDeadline(Duration.INFINITE)
+                val received = c.receive()
+                c.write((if (received && !c.inputExpired) "ok" else "no input after the deadline was removed").encodeToByteArray())
+                c.flush()
+            }
+            else -> {
+                val size = 40 shl 20
+                val result = runCatching {
+                    c.reserve(size)
+                    c.commit(size)
+                    c.flush()
+                }.exceptionOrNull()
+                (if (index == 3) stalled else steady).complete(result to start.elapsedNow())
+            }
+        }
+    }.started()
+    server.connect().use {
+        check(String(it.getInputStream().readAllBytes()) == "ok")
+    }
+    server.connect().use {
+        Thread.sleep(600)
+        it.getOutputStream().write(1)
+        check(String(it.getInputStream().readNBytes(2)) == "ok")
+    }
+    server.connect().use { _ ->
+        // Reads nothing.
+        val (failure, after) = runBlocking { withTimeout(10.seconds) { stalled.await() } }
+        check(failure is PeerGoneException) { "a stalled send ended with $failure" }
+        check(after in 900.milliseconds..5.seconds) { "a stalled send ended after $after" }
+    }
+    server.connect().use { socket ->
+        // 20 MB/s, so that the 40 MiB take 2 seconds.
+        val buffer = ByteArray(2 shl 20)
+        var left = 40 shl 20
+        while (left > 0) {
+            val n = socket.getInputStream().readNBytes(buffer, 0, minOf(left, buffer.size))
+            check(n > 0)
+            left -= n
+            Thread.sleep(100)
+        }
+        val (failure, after) = runBlocking { withTimeout(5.seconds) { steady.await() } }
+        check(failure == null) { "a slow send that made progress ended with $failure" }
+        check(after > 1500.milliseconds) { "40 MiB took only $after" }
     }
     runBlocking { check(server.stop(1.seconds, 5.seconds)) }
 }

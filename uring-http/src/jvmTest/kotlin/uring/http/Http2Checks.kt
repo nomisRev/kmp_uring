@@ -7,8 +7,12 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -80,6 +84,7 @@ fun main() {
     manyStreams()
     check(runBlocking { server.stop(5.seconds) })
     stopEndsWithGoAway()
+    idleEndsWithGoAway()
     println("HTTP/2 checks passed")
 }
 
@@ -320,6 +325,106 @@ private fun stopEndsWithGoAway() {
         check(goAway.type == GOAWAY && int32(goAway.payload) == 0)
         check(idle.nextOrNull() == null)
     }
+}
+
+// HttpTimeouts.idle: while no handler runs, the connection waits on the client, and a GOAWAY ends it after that long,
+// counted from the last handler's end or the last DATA sent. A request left open, or a response whose window stays
+// shut, does not hold it. The checks run at once.
+private fun idleEndsWithGoAway() {
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp(HttpTimeouts(requestHead = 300.milliseconds, idle = 1.seconds)) { request, response ->
+            when {
+                request.pathEquals(SLOW) -> {
+                    delay(1500)
+                    response.respond(200, null, "slow".encodeToByteArray())
+                }
+                request.pathEquals(LARGE) -> response.respond(200, null, BODY)
+                else -> response.respond(200, TEXT, HELLO)
+            }
+        }
+    }.started()
+    // The GOAWAY, after which the connection ends: how long after [start] it came.
+    fun H2.goAway(lastStream: Int, start: TimeSource.Monotonic.ValueTimeMark): Duration {
+        while (true) {
+            val f = next()
+            if (f.type == GOAWAY) {
+                check(int32(f.payload) == lastStream && int32(f.payload, 4) == 0) { "GOAWAY ${int32(f.payload)}" }
+                break
+            }
+            check(f.type == WINDOW_UPDATE || f.type == PING) { "frame ${f.type} on stream ${f.stream}" }
+        }
+        val after = start.elapsedNow()
+        check(nextOrNull() == null)
+        return after
+    }
+    fun Duration.idle(what: String) = check(this in 900.milliseconds..5.seconds) { "$what: GOAWAY after $this" }
+    fun noGoAway(f: Frame) = check(f.type != GOAWAY) { "GOAWAY before the response" }
+    val checks = listOf(
+        {
+            val start = TimeSource.Monotonic.markNow()
+            H2().use { it.goAway(0, start).idle("no request") }
+        },
+        {
+            H2().use { c ->
+                for (id in 1..9 step 2) {
+                    if (id > 1) Thread.sleep(500)
+                    c.request(id, "/plaintext")
+                    check(c.responses(id) { f -> noGoAway(f) }.single().second.text == "Hello, World!")
+                }
+                val start = TimeSource.Monotonic.markNow()
+                c.goAway(9, start).idle("after requests")
+            }
+        },
+        {
+            H2().use { c ->
+                c.request(1, "/slow")
+                check(c.responses(1) { f -> noGoAway(f) }.single().second.text == "slow")
+                c.goAway(1, TimeSource.Monotonic.markNow()).idle("after a slow handler")
+            }
+        },
+        {
+            val start = TimeSource.Monotonic.markNow()
+            H2().use { c ->
+                c.request(1, "/plaintext", end = false)
+                c.goAway(1, start).idle("a request left open")
+            }
+        },
+        {
+            H2().use { c ->
+                c.request(1, "/large")
+                var received = 0
+                while (received < 65535) c.next().let { if (it.type == DATA) received += it.payload.size }
+                c.goAway(1, TimeSource.Monotonic.markNow()).idle("a response whose window stays shut")
+            }
+        },
+        {
+            H2().use { c ->
+                // Windows that open a frame at a time: the response takes longer than the timeout, and ends.
+                c.request(1, "/large")
+                val start = TimeSource.Monotonic.markNow()
+                var received = 0
+                var window = 65535
+                while (received < BODY.size) {
+                    val f = c.next()
+                    noGoAway(f)
+                    if (f.type != DATA) continue
+                    received += f.payload.size
+                    if (received == window && received < BODY.size) {
+                        Thread.sleep(300)
+                        c.windowUpdate(0, 16384)
+                        c.windowUpdate(1, 16384)
+                        window += 16384
+                    }
+                }
+                check(start.elapsedNow() > 2.seconds)
+                c.goAway(1, TimeSource.Monotonic.markNow()).idle("after a slow response")
+            }
+        },
+    )
+    val failures = AtomicReference<Throwable>()
+    checks.map { thread { runCatching(it).onFailure { failures.compareAndSet(null, it) } } }.forEach { it.join() }
+    failures.get()?.let { throw it }
+    check(runBlocking { server.stop(5.seconds) })
 }
 
 // --- A client ---------------------------------------------------------------------------------------------------

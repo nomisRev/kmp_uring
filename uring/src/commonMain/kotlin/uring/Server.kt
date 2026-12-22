@@ -21,6 +21,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  * out of the pool, and its buffers go back at once. So one peer cannot take them all, though that many connections
  * whose handlers do not read still can.
  *
+ * A send that makes no progress for [sendTimeout], as to a peer that reads nothing, shuts its connection down: the
+ * flush fails with [PeerGoneException], and so does every later one. The ring checks this four times a second.
+ *
  * With [tls] every connection is TLS: its handler starts once the handshake is done. Serve cleartext on another port
  * with a second server.
  */
@@ -35,6 +38,7 @@ class UringConfig(
   val writeBufferSize: Int = 16 * 1024,
   val backlog: Int = 4096,
   val tls: TlsConfig? = null,
+  val sendTimeout: Duration = 60.seconds,
 ) {
   init {
     require(port in 0..65535 && threads > 0 && backlog > 0)
@@ -42,6 +46,7 @@ class UringConfig(
     require(recvBuffers in 1..32768 && recvBuffers and (recvBuffers - 1) == 0)
     require(recvBuffersPerConnection in 1..recvBuffers)
     require(recvBufferSize > 0 && writeBufferSize > 0)
+    require(sendTimeout.isPositive()) { "sendTimeout must be positive: $sendTimeout" }
   }
 }
 

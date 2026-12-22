@@ -1,5 +1,7 @@
 package uring.http
 
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import uring.NativeMemory
 import uring.TcpConnection
 import uring.copyMemory
@@ -90,11 +92,34 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
 }
 
 @PublishedApi internal const val MAX_HEAD = 8192
+
+// What the input deadline of serveHttp is for.
+@PublishedApi internal const val NOTHING_DUE = 0
+@PublishedApi internal const val HEAD_DUE = 1
+@PublishedApi internal const val REQUEST_DUE = 2
 @PublishedApi internal val HEAD_METHOD = "HEAD".encodeToByteArray()
 @PublishedApi internal const val FLUSH_AT = 64 * 1024
 @PublishedApi internal val BAD_REQUEST_RESPONSE = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
 @PublishedApi internal val TOO_LARGE_RESPONSE =
     "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
+
+/**
+ * How long [serveHttp] waits for a client. A connection closes, without a response, when a request's head has not
+ * come whole [requestHead] after its first bytes, or after the connection opened for the first request, so that a
+ * client cannot hold it by sending slowly or not at all. It closes too when no request comes for [idle] after the last
+ * response, and in HTTP/2, when no stream has been open for that long: a GOAWAY says so first (RFC 9113, 6.8). A
+ * handler takes as long as it takes. [Duration.INFINITE] waits for ever; a stalled send ends with
+ * [uring.UringConfig.sendTimeout].
+ */
+class HttpTimeouts(val requestHead: Duration = 30.seconds, val idle: Duration = 60.seconds) {
+    init {
+        require(requestHead.isPositive() && idle.isPositive()) { "Timeouts must be positive: $requestHead, $idle" }
+    }
+
+    companion object {
+        val DEFAULT: HttpTimeouts = HttpTimeouts()
+    }
+}
 
 /** The protocols for [uring.TlsConfig.applicationProtocols] of a server that runs [serveHttp]: HTTP/2 first. */
 val HTTP_APPLICATION_PROTOCOLS: List<String> = listOf("h2", "http/1.1")
@@ -108,20 +133,29 @@ val HTTP_APPLICATION_PROTOCOLS: List<String> = listOf("h2", "http/1.1")
  * it is answered. Only a head split across receives is copied, into a carry buffer, to be parsed whole. Pipelined
  * requests are answered in order and flushed together once no more input is queued. A request with a body is refused:
  * this prototype reads none. Once the server stops, the next response says `Connection: close` and no request is taken
- * after it. One that has arrived behind a response without it is still answered (RFC 9112, 9.6).
+ * after it. One that has arrived behind a response without it is still answered (RFC 9112, 9.6). [timeouts] says how
+ * long the client may take.
  */
-suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpRequest, HttpResponse) -> Unit) {
-    if (applicationProtocol == "h2") return serveHttp2(0) { request, response -> handler(request, response) }
+suspend inline fun TcpConnection.serveHttp(
+    timeouts: HttpTimeouts = HttpTimeouts.DEFAULT,
+    crossinline handler: suspend (HttpRequest, HttpResponse) -> Unit,
+) {
+    if (applicationProtocol == "h2") return serveHttp2(0, timeouts) { request, response -> handler(request, response) }
     val request = HttpRequest()
     val response = HttpResponse(this)
     var carry = 0L
     var carryLength = 0
+    // The first request's head is due from now. Its deadline is not moved by what comes of it: only by a whole head.
+    setInputDeadline(timeouts.requestHead)
+    var due = HEAD_DUE
     // The preface may come in more than one chunk, and its first byte could start an HTTP/1.1 request too.
     var preface = 0
     while (!isTls && receive(stopOnShutdown = true)) {
         val n = prefaceMatched(chunkAddress, chunkLength, preface)
         if (n < 0) break
-        if (preface + n == PREFACE_LENGTH) return serveHttp2(preface) { request, response -> handler(request, response) }
+        if (preface + n == PREFACE_LENGTH) {
+            return serveHttp2(preface, timeouts) { request, response -> handler(request, response) }
+        }
         preface += n
         release()
     }
@@ -158,6 +192,11 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
                 }
                 if (n < 0) return refuse(if (n == HEADERS_TOO_LARGE) TOO_LARGE_RESPONSE else BAD_REQUEST_RESPONSE)
                 if (request.hasBody) return refuse(BAD_REQUEST_RESPONSE)
+                // The head has come: the handler has no deadline.
+                if (due != NOTHING_DUE) {
+                    setInputDeadline(Duration.INFINITE)
+                    due = NOTHING_DUE
+                }
                 response.written = false
                 response.last = !request.keepAlive
                 response.head = request.methodIs(HEAD_METHOD)
@@ -174,6 +213,16 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
             }
             release()
             if (pendingOutput > 0 && (!hasMoreInput || pendingOutput >= FLUSH_AT)) flush()
+            // A head is due once part of it is here, the next request once the responses are sent.
+            if (carryLength > 0) {
+                if (due != HEAD_DUE) {
+                    setInputDeadline(timeouts.requestHead)
+                    due = HEAD_DUE
+                }
+            } else if (pendingOutput == 0) {
+                setInputDeadline(timeouts.idle)
+                due = REQUEST_DUE
+            }
         }
         // The last response, and those batched before it.
         if (pendingOutput > 0) flush()

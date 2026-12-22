@@ -3,6 +3,7 @@ package uring.http
 import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketException
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -11,9 +12,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.random.Random
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -61,6 +66,7 @@ fun main() {
     requestLines()
     connectionField()
     lastResponseIsWhole()
+    timeouts()
     println("HTTP checks passed")
 }
 
@@ -246,6 +252,85 @@ private fun lastResponseIsWhole() {
         }
         runBlocking { check(server.stop(5.seconds, 10.seconds)) }
     }
+}
+
+// HttpTimeouts: a client that sends nothing, or a head too slowly, is closed after requestHead without a response;
+// between requests it has idle, and a handler has as long as it takes. The checks run at once.
+private fun timeouts() {
+    val slow = "/slow".encodeToByteArray()
+    val server = Server(UringConfig(port = 0)) {
+        it.serveHttp(HttpTimeouts(requestHead = 300.milliseconds, idle = 1500.milliseconds)) { request, response ->
+            if (request.pathEquals(slow)) delay(2000)
+            response.respond(200, null, OK)
+        }
+    }.started()
+    fun open() = Socket("127.0.0.1", server.port).apply {
+        soTimeout = 5000
+        tcpNoDelay = true
+    }
+    // How long until the server closes the connection, from [start]: it sends nothing more.
+    fun Socket.closedAfter(start: TimeSource.Monotonic.ValueTimeMark): Duration {
+        val next = try {
+            getInputStream().read()
+        } catch (_: SocketException) {
+            -1
+        }
+        check(next == -1) { "a response to a client that took too long" }
+        return start.elapsedNow()
+    }
+    fun Duration.within(range: ClosedRange<Duration>, what: String) = check(this in range) { "$what: closed after $this" }
+    val head = 250.milliseconds..1200.milliseconds
+    val idle = 1400.milliseconds..5.seconds
+    val checks = listOf(
+        {
+            val start = TimeSource.Monotonic.markNow()
+            open().use { it.closedAfter(start).within(head, "a client that sends nothing") }
+        },
+        {
+            open().use { socket ->
+                val start = TimeSource.Monotonic.markNow()
+                socket.send("GET / HTTP/1.1\r\n")
+                val trickle = thread {
+                    runCatching { repeat(30) { Thread.sleep(100); socket.send("X") } }
+                }
+                socket.closedAfter(start).within(head, "a head that trickles in")
+                trickle.join()
+            }
+        },
+        {
+            open().use { socket ->
+                val start = TimeSource.Monotonic.markNow()
+                socket.send("PRI * HTTP/2.0\r\n")
+                socket.closedAfter(start).within(head, "half an HTTP/2 preface")
+            }
+        },
+        {
+            open().use { socket ->
+                // Each head comes in two parts, and the next request after longer than a head may take.
+                repeat(4) {
+                    socket.send("GET / HTTP/1.1\r\n")
+                    Thread.sleep(100)
+                    socket.send("Host: a\r\n\r\n")
+                    check(String(socket.getInputStream().readNBytes(KEPT.length)).dated() == KEPT)
+                    Thread.sleep(600)
+                }
+                socket.send(GET)
+                check(String(socket.getInputStream().readNBytes(KEPT.length)).dated() == KEPT)
+                val start = TimeSource.Monotonic.markNow()
+                socket.closedAfter(start).within(idle, "an idle connection")
+            }
+        },
+        {
+            open().use { socket ->
+                socket.send("GET /slow HTTP/1.1\r\nHost: a\r\n\r\n$GET")
+                check(String(socket.getInputStream().readNBytes(2 * KEPT.length)).dated() == KEPT + KEPT)
+            }
+        },
+    )
+    val failures = AtomicReference<Throwable>()
+    checks.map { thread { runCatching(it).onFailure { failures.compareAndSet(null, it) } } }.forEach { it.join() }
+    failures.get()?.let { throw it }
+    runBlocking { check(server.stop(1.seconds, 5.seconds)) }
 }
 
 private fun stopping(

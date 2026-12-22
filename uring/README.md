@@ -53,6 +53,12 @@ fat JAR sets the equivalent manifest attribute.
   a wait for input, as at a stop or a timeout, while the peer has not acknowledged all of its
   output. A stop waits for this within its grace period, and cancels it after that.
 * A handler that ends with a `PeerGoneException` (reset, broken pipe) is not reported.
+* `setInputDeadline(after)` ends a wait for input that takes too long: `receive` returns false
+  from then on, as at the end of input, and `inputExpired` says why. Output still goes out. A
+  send that makes no progress for `UringConfig.sendTimeout` (60 seconds), as to a peer that
+  reads nothing, shuts the connection down, and its flush throws a `PeerGoneException`. One
+  timeout per ring checks both four times a second, so a deadline is a field to write, with no
+  timer of its own, and it passes up to a quarter of a second late.
 * During the grace period nothing is accepted and existing handlers finish. HTTP stops
   waiting for requests and closes idle keep-alive connections. The next response says
   `Connection: close` and no request is taken after it (RFC 9112, 9.6); one that arrived
@@ -144,21 +150,25 @@ cancellation after a queued resume, graceful drain, escalation to cancellation, 
 finalizers, restart, `start` on a taken port, `stop` with its grace period and timeout, clients
 that reset, and detached work on a proactor that stops or has failed. They also cover a
 connection whose handler does not read, two servers that start at once on one port, output not
-yet acknowledged when a handler ends after a wait, large output on a kept connection, an accept
-that fails while all timers are taken, a task of the application that throws, and a handler
-that stops another server. HTTP checks cover the Date of responses, what HTTP Garden found
-(Host, the forms of a target, later versions, empty lines before a request), heads split across
-receives or larger than the limit in one, and how connections end. HTTP/2 checks cover the
-HPACK examples of RFC 7541, streams that run at once, a body that waits for the flow-control
-windows, a handler that fails or whose stream is reset, handlers that outlive their reset, a
-request body, frames split byte by byte, HEAD, and stopping with GOAWAY. TLS checks, with the
-JDK as the client and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with 25), cover
-ALPN and its refusal, the groups of key exchange, a megabyte both ways, records split every 7
-bytes, close_notify, key updates, the alert that refuses a renegotiation while the handler
-waits for input, 100 handshakes at once, cleartext sent to the TLS port, the handshake timeout
-for a silent client and for a partial ClientHello, a stop during a handshake, and what `start`
-says about a missing library, chain or matching key. HTTPS checks run the JDK's HTTP client
-over HTTP/2 and HTTP/1.1: many streams, large bodies, HEAD and a graceful stop.
+yet acknowledged when a handler ends after a wait, large output on a kept connection, input
+deadlines, a send that stalls for longer than its timeout and a slow one that does not, an
+accept that fails while all timers are taken, a task of the application that throws, and a
+handler that stops another server. HTTP checks cover the Date of responses, what HTTP Garden
+found (Host, the forms of a target, later versions, empty lines before a request), heads split
+across receives or larger than the limit in one, how connections end, and the timeouts: for a
+client that sends nothing, a head that trickles in, half a preface, a connection left idle and
+a slow handler. HTTP/2 checks cover the HPACK examples of RFC 7541, streams that run at once, a
+body that waits for the flow-control windows, a handler that fails or whose stream is reset,
+handlers that outlive their reset, a request body, frames split byte by byte, HEAD, stopping
+with GOAWAY, and the GOAWAY of an idle connection, also with a request left open or a window
+kept shut, and none while a slow handler runs or windows open slowly. TLS checks, with the JDK
+as the client and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with 25), cover ALPN
+and its refusal, the groups of key exchange, a megabyte both ways, records split every 7 bytes,
+close_notify, key updates, the alert that refuses a renegotiation while the handler waits for
+input, 100 handshakes at once, cleartext sent to the TLS port, the handshake timeout for a
+silent client and for a partial ClientHello, a stop during a handshake, and what `start` says
+about a missing library, chain or matching key. HTTPS checks run the JDK's HTTP client over
+HTTP/2 and HTTP/1.1: many streams, large bodies, HEAD and a graceful stop.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine
@@ -169,5 +179,5 @@ native memory, client allocations and other threads. See the [allocation and
 throughput comparison](../results/20261220T201505Z-uring-coroutines/summary.md) for the Native
 measurements and limitations. Handlers that do not read can still take all of a ring's provided
 buffers, `recvBuffers / recvBuffersPerConnection` connections of them, and the application must
-bound its own staged output and concurrency. A new connection allocates about 1815 bytes on the
+bound its own staged output and concurrency. A new connection allocates about 1840 bytes on the
 JVM, 1744 before TLS.

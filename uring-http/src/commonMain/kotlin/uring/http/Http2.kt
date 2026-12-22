@@ -2,6 +2,7 @@ package uring.http
 
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
+import kotlin.time.Duration
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -46,8 +47,12 @@ internal fun copyPreface(address: Long, length: Int) = copyToNative(PREFACE, 0, 
 
 /** Serves HTTP/2 on this connection until it ends. Its first [preface] bytes, the start of the preface, are read. */
 @PublishedApi
-internal suspend fun TcpConnection.serveHttp2(preface: Int, handler: suspend (HttpRequest, HttpResponse) -> Unit) {
-    Http2Connection(this, handler, currentCoroutineContext(), preface).serve()
+internal suspend fun TcpConnection.serveHttp2(
+    preface: Int,
+    timeouts: HttpTimeouts,
+    handler: suspend (HttpRequest, HttpResponse) -> Unit,
+) {
+    Http2Connection(this, handler, currentCoroutineContext(), preface, timeouts).serve()
 }
 
 // Frame types (6), flags, settings (6.5.2) and error codes (7).
@@ -165,6 +170,10 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
  * Like HTTP/1.1 here, a request with a body is refused with 400: the handler reads none. The body is still taken and
  * dropped, and what it takes of the flow-control windows is given back at once. When the server stops, a GOAWAY says
  * which streams are still served, and the connection ends after them (6.8).
+ *
+ * While no handler runs, the connection waits on the client: for a request, the rest of one, or a window for a
+ * response. After [HttpTimeouts.idle] of that, counted from the last handler's end or the last DATA sent, a GOAWAY
+ * ends the connection.
  */
 @OptIn(InternalCoroutinesApi::class)
 internal class Http2Connection(
@@ -172,6 +181,7 @@ internal class Http2Connection(
     private val handler: suspend (HttpRequest, HttpResponse) -> Unit,
     private val context: CoroutineContext,
     private var prefaceRead: Int,
+    private val timeouts: HttpTimeouts,
 ) {
     private val children = SupervisorJob(context.job)
     private val scope = CoroutineScope(context + children)
@@ -192,6 +202,9 @@ internal class Http2Connection(
     private var reading = false
 
     private val streams = ArrayList<Http2Stream>()
+
+    // Handlers that have not returned, of open streams or closed ones. While there are none, the input deadline runs.
+    private var handling = 0
 
     // Handlers of closed streams that have not ended yet. They count towards the limit of streams, so that resets do
     // not pile up handlers (CVE-2023-44487).
@@ -230,6 +243,7 @@ internal class Http2Connection(
         val writer = scope.launch(start = CoroutineStart.UNDISPATCHED) { write() }
         var completed = false
         try {
+            connection.setInputDeadline(timeouts.idle)
             settings()
             read()
             completed = true
@@ -255,6 +269,11 @@ internal class Http2Connection(
     private suspend fun read() {
         while (true) {
             if (!connection.receive(stopOnShutdown = goAwayStream < 0)) {
+                // Idle for too long: the streams still open wait on the client too.
+                if (connection.inputExpired) {
+                    if (goAwayStream < 0) goAway(NO_ERROR)
+                    return
+                }
                 if (goAwayStream >= 0 || !connection.isClosing) return
                 goAway(NO_ERROR)
                 if (streams.isEmpty()) return
@@ -676,6 +695,7 @@ internal class Http2Connection(
     }
 
     private suspend fun run(s: Http2Stream) {
+        if (handling++ == 0) connection.setInputDeadline(Duration.INFINITE)
         try {
             handler(s.request, s.response)
             if (!s.response.written) s.response.respond(500, null, EMPTY)
@@ -688,6 +708,7 @@ internal class Http2Connection(
             handleCoroutineException(context, failure)
         } finally {
             s.running = false
+            if (--handling == 0 && !ended) connection.setInputDeadline(timeouts.idle)
             if (s.closed) {
                 closedRunning--
                 idle.add(s)
@@ -765,6 +786,8 @@ internal class Http2Connection(
             s.pendingOffset += n
             s.sendWindow -= n
             sendWindow -= n
+            // While no handler runs, DATA going out shows that the client reads: the connection is not idle.
+            if (handling == 0 && !ended) connection.setInputDeadline(timeouts.idle)
             if (n == left) break
         }
         s.pending = null
