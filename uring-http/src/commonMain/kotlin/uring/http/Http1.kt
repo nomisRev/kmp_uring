@@ -107,9 +107,9 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
  * How long [serveHttp] waits for a client. A connection closes, without a response, when a request's head has not
  * come whole [requestHead] after its first bytes, or after the connection opened for the first request, so that a
  * client cannot hold it by sending slowly or not at all. It closes too when no request comes for [idle] after the last
- * response, and in HTTP/2, when no stream has been open for that long: a GOAWAY says so first (RFC 9113, 6.8). A
- * handler takes as long as it takes. [Duration.INFINITE] waits for ever; a stalled send ends with
- * [uring.UringConfig.sendTimeout].
+ * response. HTTP/2 counts [idle] while no handler runs and no DATA goes out, so that a request left open or a window
+ * kept shut does not hold the connection either, and a GOAWAY ends it (RFC 9113, 6.8). A handler takes as long as it
+ * takes. [Duration.INFINITE] waits for ever; a stalled send ends with [uring.UringConfig.sendTimeout].
  */
 class HttpTimeouts(val requestHead: Duration = 30.seconds, val idle: Duration = 60.seconds) {
     init {
