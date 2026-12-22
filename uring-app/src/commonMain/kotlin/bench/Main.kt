@@ -23,9 +23,12 @@ private val JSON = "application/json".encodeToByteArray()
 private val HELLO = "Hello, World!".encodeToByteArray()
 private val EMPTY = ByteArray(0)
 
-// Not benchmarked: they check that delay and withTimeout run on the ring's timers.
+// Not benchmarked: they check that delay and withTimeout run on the ring's timers, and that a request body comes whole
+// (scripts/edge.sh).
 private val SLEEP = "/sleep".encodeToByteArray()
 private val TIMEOUT = "/timeout".encodeToByteArray()
+private val ECHO = "/echo".encodeToByteArray()
+private val OCTETS = "application/octet-stream".encodeToByteArray()
 
 private data class User(val id: Int, val name: String)
 
@@ -66,6 +69,7 @@ private suspend fun serve(connection: TcpConnection) {
             } catch (_: TimeoutCancellationException) {
                 response.respond(200, TEXT_PLAIN, "timed out".encodeToByteArray())
             }
+            request.pathEquals(ECHO) -> response.respond(200, OCTETS, request.readBody())
             else -> response.respond(404, null, EMPTY)
         }
     }

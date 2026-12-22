@@ -30,6 +30,7 @@ private const val PORT = 18185
 private val PLAINTEXT = "/plaintext".encodeToByteArray()
 private val LARGE = "/large".encodeToByteArray()
 private val SLOW = "/slow".encodeToByteArray()
+private val ECHO = "/echo".encodeToByteArray()
 private val TEXT = "text/plain".encodeToByteArray()
 private val HELLO = "Hello, World!".encodeToByteArray()
 private val BODY = ByteArray(300_000) { (it % 251).toByte() }
@@ -48,6 +49,7 @@ fun main() {
             when {
                 request.pathEquals(PLAINTEXT) -> response.respond(200, TEXT, HELLO)
                 request.pathEquals(LARGE) -> response.respond(200, null, BODY)
+                request.pathEquals(ECHO) -> response.respond(200, null, request.readBody())
                 request.pathEquals(SLOW) -> {
                     delay(300)
                     response.respond(200, null, "slow".encodeToByteArray())
@@ -63,6 +65,7 @@ fun main() {
                 alpnChooses(h2, h1)
                 streamsAtOnce(h2)
                 largeBodies(h2, h1)
+                uploads(h2, h1)
                 head(h2, h1)
                 stopLetsRequestsFinish(server, h2, h1)
             }
@@ -99,6 +102,32 @@ private fun largeBodies(h2: HttpClient, h1: HttpClient) {
         for (response in responses.map { it.get(10, TimeUnit.SECONDS) }) {
             check(response.statusCode() == 200 && response.body().contentEquals(BODY)) { "${response.version()}" }
         }
+    }
+}
+
+// Bodies of a length and of none said ahead, which HTTP/1.1 sends chunked; several at once on one HTTP/2 connection,
+// past its window; and one above the limit of 1 MiB.
+private fun uploads(h2: HttpClient, h1: HttpClient) {
+    for (client in listOf(h2, h1)) {
+        for (body in listOf(ByteArray(0), "x".encodeToByteArray(), BODY)) {
+            val publishers = listOf(
+                ClientRequest.BodyPublishers.ofByteArray(body),
+                ClientRequest.BodyPublishers.ofInputStream { body.inputStream() },
+            )
+            for (publisher in publishers) {
+                val request = ClientRequest.newBuilder(uri("/echo")).POST(publisher).timeout(Duration.ofSeconds(10)).build()
+                val responses = List(4) { client.sendAsync(request, BodyHandlers.ofByteArray()) }
+                for (response in responses.map { it.get(10, TimeUnit.SECONDS) }) {
+                    check(response.statusCode() == 200 && response.body().contentEquals(body)) {
+                        "${response.version()} ${response.statusCode()}: ${response.body().size} of ${body.size}"
+                    }
+                }
+            }
+        }
+        val tooLarge = ClientRequest.newBuilder(uri("/echo")).POST(ClientRequest.BodyPublishers.ofByteArray(ByteArray(2 shl 20)))
+            .timeout(Duration.ofSeconds(10)).build()
+        val response = client.send(tooLarge, BodyHandlers.ofString())
+        check(response.statusCode() == 413) { "${response.version()} ${response.statusCode()}" }
     }
 }
 

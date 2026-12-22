@@ -17,6 +17,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uring.NativeMemory
 import uring.TcpConnection
 import uring.copyMemory
@@ -50,9 +51,10 @@ internal fun copyPreface(address: Long, length: Int) = copyToNative(PREFACE, 0, 
 internal suspend fun TcpConnection.serveHttp2(
     preface: Int,
     timeouts: HttpTimeouts,
+    maxBody: Long,
     handler: suspend (HttpRequest, HttpResponse) -> Unit,
 ) {
-    Http2Connection(this, handler, currentCoroutineContext(), preface, timeouts).serve()
+    Http2Connection(this, handler, currentCoroutineContext(), preface, timeouts, maxBody).serve()
 }
 
 // Frame types (6), flags, settings (6.5.2) and error codes (7).
@@ -96,6 +98,9 @@ private const val MAX_WINDOW = 0x7FFFFFFFL
 private const val MAX_STREAMS = 100
 private const val MAX_BLOCK = 64 * 1024 // a header block, compressed, across its CONTINUATION frames
 private const val MAX_BACKLOG = 1 shl 20 // output that waits for the peer before input is read again
+private const val BODY_BUFFER = 65536 // a stream's body that its handler has not read, at most its window
+private const val CONNECTION_WINDOW = MAX_STREAMS * DEFAULT_WINDOW // as much as all streams may keep at once
+private const val REFUND_AT = 16384 // what a handler reads of a body before the windows are opened by as much
 
 private val METHOD = ":method".encodeToByteArray()
 private val SCHEME = ":scheme".encodeToByteArray()
@@ -118,14 +123,17 @@ private const val MALFORMED = 1
 private const val TOO_LARGE = 2
 
 /** One request and its response. A connection keeps those it is done with for its next streams. */
-internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection) {
+internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection) : BodySource() {
     var id = 0
     val fields = HeaderList()
-    val request = HttpRequest()
+    val request = HttpRequest().also { it.body = this }
     val response = HttpResponse(connection).also { it.stream = this }
 
     /** The client has ended its side (END_STREAM). */
     var remoteClosed = false
+
+    /** The server has ended its side: the response is sent. */
+    var localClosed = false
 
     /** The stream left the connection: answered, or reset by either side. */
     var closed = false
@@ -139,6 +147,23 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
     var received = 0L
     var sendWindow = 0L
 
+    // The body as DATA brings it, until the handler reads it: a ring of BODY_BUFFER bytes from [bodyStart], taken
+    // with the first DATA. The part the handler was given, [taken], is read once it asks for the next. What it has
+    // read goes back to the client's windows once there is [REFUND_AT] of it, or nothing left to read.
+    var body = 0L
+    var bodyStart = 0
+    var buffered = 0
+    var taken = 0
+    var unrefunded = 0
+    var receiveWindow = DEFAULT_WINDOW
+    var bodyFailed = 0
+    var bodyWaiter: CancellableContinuation<Unit>? = null
+
+    // Body dropped once no handler reads it.
+    var dropped = 0L
+
+    override suspend fun next(request: HttpRequest): Boolean = owner.nextBody(this)
+
     // A body the windows did not let out yet, from [pendingOffset]. It is copied once it has to wait.
     var pending: ByteArray? = null
     var pendingOffset = 0
@@ -148,7 +173,11 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
     fun open(id: Int, window: Long) {
         this.id = id
         remoteClosed = false
+        localClosed = false
         closed = false
+        receiveWindow = DEFAULT_WINDOW
+        bodyFailed = 0
+        dropped = 0
         job = null
         head = false
         contentLength = -1
@@ -167,9 +196,13 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
  * others go on. Responses are written where the connection's output lies, and a writer coroutine sends them. While it
  * does, what is written waits in a side buffer, since the connection's buffer cannot change under a send.
  *
- * Like HTTP/1.1 here, a request with a body is refused with 400: the handler reads none. The body is still taken and
- * dropped, and what it takes of the flow-control windows is given back at once. When the server stops, a GOAWAY says
- * which streams are still served, and the connection ends after them (6.8).
+ * A handler starts once its request's head has come, and reads the body as DATA brings it: each stream keeps what its
+ * handler has not read yet, at most its window of 64 KiB, and the windows open again as the handler reads (6.9). The
+ * connection's window has room for all streams' windows at once, so that a handler that does not read holds back its
+ * own stream's body only, and the memory bodies take stays below 64 KiB a stream. A body that goes on after the
+ * response and the handler's end is dropped while it is small; a larger one is cut short with RST_STREAM NO_ERROR
+ * (8.1). When the server stops, a GOAWAY says which streams are still served, and the connection
+ * ends after them (6.8).
  *
  * While no handler runs, the connection waits on the client: for a request, the rest of one, or a window for a
  * response. After [HttpTimeouts.idle] of that, counted from the last handler's end or the last DATA sent, a GOAWAY
@@ -182,6 +215,7 @@ internal class Http2Connection(
     private val context: CoroutineContext,
     private var prefaceRead: Int,
     private val timeouts: HttpTimeouts,
+    private val maxBody: Long,
 ) {
     private val children = SupervisorJob(context.job)
     private val scope = CoroutineScope(context + children)
@@ -194,6 +228,9 @@ internal class Http2Connection(
     private var initialWindow = DEFAULT_WINDOW
     private var maxFrame = MAX_FRAME
     private var sendWindow = DEFAULT_WINDOW
+
+    // What the client may still send on the connection, opened to CONNECTION_WINDOW after the server's SETTINGS (6.9.2).
+    private var receiveWindow = CONNECTION_WINDOW
 
     private var settingsSeen = false
     private var lastStream = 0
@@ -245,6 +282,7 @@ internal class Http2Connection(
         try {
             connection.setInputDeadline(timeouts.idle)
             settings()
+            windowUpdate(0, (CONNECTION_WINDOW - DEFAULT_WINDOW).toInt())
             read()
             completed = true
         } finally {
@@ -369,27 +407,71 @@ internal class Http2Connection(
     // 6.1
     private fun data(flags: Int, id: Int, payload: Long, length: Int) {
         if (id == 0) return connectionError(PROTOCOL_ERROR)
+        var at = payload
         var size = length
         if (flags and PADDED != 0) {
             if (length == 0) return connectionError(FRAME_SIZE_ERROR)
             val pad = u8(payload)
             if (pad >= length) return connectionError(PROTOCOL_ERROR)
+            at++
             size = length - 1 - pad
         }
         val s = find(id)
         if (s == null && id > lastStream) return connectionError(PROTOCOL_ERROR)
-        // Padding counts too. The connection's window covers frames of closed streams as well.
-        if (length > 0) windowUpdate(0, length)
+        // Padding counts too (6.9.1). The connection's window covers frames of closed streams as well.
+        receiveWindow -= length
+        if (receiveWindow < 0) return connectionError(FLOW_CONTROL_ERROR)
         if (s == null) {
+            giveBack(length)
             if (closedState(id) != RESET) streamError(id, STREAM_CLOSED)
             return
         }
-        if (s.remoteClosed) return streamError(id, STREAM_CLOSED)
+        if (s.remoteClosed) {
+            giveBack(length)
+            return streamError(id, STREAM_CLOSED)
+        }
+        s.receiveWindow -= length
         s.received += size
-        if (size > 0) s.request.hasBody = true
-        if (s.contentLength >= 0 && s.received > s.contentLength) return streamError(id, PROTOCOL_ERROR)
-        if (flags and END_STREAM != 0) remoteEnd(s)
-        else if (length > 0) windowUpdate(id, length)
+        if (s.receiveWindow < 0 || s.contentLength >= 0 && s.received > s.contentLength) {
+            giveBack(length)
+            return streamError(id, if (s.receiveWindow < 0) FLOW_CONTROL_ERROR else PROTOCOL_ERROR)
+        }
+        // The body is kept while its handler runs, until it reads it. The rest goes back to the windows at once.
+        var kept = 0
+        if (size > 0) {
+            if (s.running && s.bodyFailed == 0) {
+                if (s.received > maxBody) s.bodyFailed = 413 else {
+                    keep(s, at, size)
+                    kept = size
+                }
+                wakeBody(s)
+            } else s.dropped += size
+        }
+        val back = length - kept
+        giveBack(back)
+        if (flags and END_STREAM != 0) return remoteEnd(s)
+        if (s.localClosed && !s.running && !dropsRest(s)) return cutShort(s)
+        if (back > 0) {
+            s.receiveWindow += back
+            windowUpdate(id, back)
+        }
+    }
+
+    private fun keep(s: Http2Stream, from: Long, n: Int) {
+        if (s.body == 0L) s.body = NativeMemory.allocate(BODY_BUFFER.toLong())
+        // The stream's window holds what it keeps below BODY_BUFFER.
+        val end = (s.bodyStart + s.buffered) and (BODY_BUFFER - 1)
+        val first = minOf(n, BODY_BUFFER - end)
+        copyMemory(from, s.body + end, first)
+        if (n > first) copyMemory(from + first, s.body, n - first)
+        s.buffered += n
+    }
+
+    // The connection's window, for what is not kept.
+    private fun giveBack(n: Int) {
+        if (n <= 0) return
+        receiveWindow += n
+        windowUpdate(0, n)
     }
 
     // 6.2
@@ -476,7 +558,15 @@ internal class Http2Connection(
         when (requestOf(s)) {
             MALFORMED -> streamError(id, PROTOCOL_ERROR)
             TOO_LARGE -> respond(s, 431, null, EMPTY)
-            else -> if (endStream) remoteEnd(s)
+            // Without DATA, a content-length above 0 is wrong (8.1.1).
+            else -> if (endStream && s.contentLength > 0) streamError(id, PROTOCOL_ERROR)
+            else if (s.contentLength > maxBody) {
+                s.bodyFailed = 413
+                respond(s, 413, null, EMPTY)
+            } else {
+                s.running = true
+                s.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run(s) }
+            }
         }
     }
 
@@ -580,7 +670,7 @@ internal class Http2Connection(
         if (f.tooLarge) return TOO_LARGE
         r.base = f.base
         r.headerCount = 0
-        r.hasBody = false
+        r.bodyLength = 0
         var method = -1
         var scheme = -1
         var path = -1
@@ -628,6 +718,8 @@ internal class Http2Connection(
             r.addHeader(name, HOST.size, f.valueStart(authority), f.valueLength(authority))
         }
         s.head = valueIs(f, method, HEAD)
+        r.hasBody = !s.remoteClosed
+        r.contentLength = if (s.remoteClosed) 0 else s.contentLength
         return WELL_FORMED
     }
 
@@ -689,15 +781,18 @@ internal class Http2Connection(
     private fun remoteEnd(s: Http2Stream) {
         s.remoteClosed = true
         if (s.contentLength >= 0 && s.received != s.contentLength) return streamError(s.id, PROTOCOL_ERROR)
-        if (s.request.hasBody) return respond(s, 400, null, EMPTY)
-        s.running = true
-        s.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run(s) }
+        if (s.localClosed) return close(s, reset = false)
+        wakeBody(s)
     }
 
     private suspend fun run(s: Http2Stream) {
         if (handling++ == 0) connection.setInputDeadline(Duration.INFINITE)
         try {
-            handler(s.request, s.response)
+            try {
+                handler(s.request, s.response)
+            } catch (refused: HttpException) {
+                if (!s.response.written) s.response.respond(refused.status, null, EMPTY)
+            }
             if (!s.response.written) s.response.respond(500, null, EMPTY)
         } catch (cancelled: CancellationException) {
             // Cancelled because the stream or the connection ended, or ended by a timeout of its own.
@@ -708,12 +803,93 @@ internal class Http2Connection(
             handleCoroutineException(context, failure)
         } finally {
             s.running = false
+            dropBody(s)
             if (--handling == 0 && !ended) connection.setInputDeadline(timeouts.idle)
             if (s.closed) {
                 closedRunning--
                 idle.add(s)
-            }
+            } else if (s.localClosed && !ended) cutShort(s)
         }
+    }
+
+    // --- Bodies -----------------------------------------------------------------------------------------------
+
+    /** The next part of the body of [s], for [HttpRequest.receiveBody]. */
+    internal suspend fun nextBody(s: Http2Stream): Boolean {
+        val r = s.request
+        r.bodyLength = 0
+        if (s.taken > 0) {
+            s.bodyStart = (s.bodyStart + s.taken) and (BODY_BUFFER - 1)
+            s.buffered -= s.taken
+            s.unrefunded += s.taken
+            s.taken = 0
+        }
+        while (true) {
+            if (s.bodyFailed != 0) {
+                throw HttpException(s.bodyFailed, if (s.bodyFailed == 413) "A body larger than $maxBody bytes" else "The client stopped sending the body")
+            }
+            if (s.buffered > 0) {
+                if (s.unrefunded >= REFUND_AT) refund(s)
+                val n = minOf(s.buffered, BODY_BUFFER - s.bodyStart)
+                r.bodyAddress = s.body + s.bodyStart
+                r.bodyLength = n
+                s.taken = n
+                return true
+            }
+            refund(s)
+            if (s.remoteClosed) return false
+            check(!s.closed && !ended) { "The response ended the stream before its body" }
+            val arrived = try {
+                withTimeoutOrNull(timeouts.requestBody) { suspendCancellableCoroutine<Unit> { s.bodyWaiter = it } }
+            } finally {
+                s.bodyWaiter = null
+            }
+            if (arrived == null) s.bodyFailed = 408
+        }
+    }
+
+    private fun wakeBody(s: Http2Stream) {
+        val waiter = s.bodyWaiter ?: return
+        s.bodyWaiter = null
+        waiter.resume(Unit)
+    }
+
+    // Opens the windows by what the handler has read of the body: the stream's only while the client can still send.
+    private fun refund(s: Http2Stream) {
+        val n = s.unrefunded
+        if (n == 0) return
+        s.unrefunded = 0
+        if (ended) return
+        giveBack(n)
+        if (!s.remoteClosed && !s.closed) {
+            s.receiveWindow += n
+            windowUpdate(s.id, n)
+        }
+    }
+
+    // The handler is done: what it has not read of the body is dropped.
+    private fun dropBody(s: Http2Stream) {
+        s.unrefunded += s.buffered
+        s.buffered = 0
+        s.taken = 0
+        s.bodyStart = 0
+        refund(s)
+        if (s.body != 0L) {
+            NativeMemory.free(s.body, BODY_BUFFER.toLong())
+            s.body = 0
+        }
+    }
+
+    // Whether the rest of a body that nobody reads is dropped as it comes, so that the stream ends as the client
+    // meant: while it is small, as over HTTP/1.1.
+    private fun dropsRest(s: Http2Stream): Boolean = s.bodyFailed == 0 && s.dropped <= DISCARD_LIMIT &&
+        (s.contentLength < 0 || s.contentLength - s.received <= DISCARD_LIMIT)
+
+    // The response is sent and its handler done, but the client still sends: it may stop (8.1).
+    private fun cutShort(s: Http2Stream) {
+        if (dropsRest(s)) return
+        rst(s.id, NO_ERROR)
+        close(s, reset = true)
     }
 
     // --- Responses --------------------------------------------------------------------------------------------
@@ -809,12 +985,11 @@ internal class Http2Connection(
         }
     }
 
-    // The server has sent END_STREAM.
+    // The server has sent END_STREAM. The response may have come before the whole request (8.1).
     private fun localEnd(s: Http2Stream) {
+        s.localClosed = true
         if (s.remoteClosed) return close(s, reset = false)
-        // The response came before the whole request: the client may stop sending it (8.1).
-        rst(s.id, NO_ERROR)
-        close(s, reset = true)
+        if (!s.running) cutShort(s)
     }
 
     // --- Streams ----------------------------------------------------------------------------------------------
@@ -834,7 +1009,10 @@ internal class Http2Connection(
         }
         s.pending = null
         remember(s.id, reset)
-        if (s.running) closedRunning++ else idle.add(s)
+        if (s.running) closedRunning++ else {
+            dropBody(s)
+            idle.add(s)
+        }
         // After a GOAWAY, the connection ends with its last stream. The reader may be waiting for input: a PING
         // brings some.
         if (goAwayStream >= 0 && streams.isEmpty() && !reading && !ended) {

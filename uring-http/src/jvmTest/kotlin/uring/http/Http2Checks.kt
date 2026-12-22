@@ -23,6 +23,7 @@ import uring.Server
 import uring.UringConfig
 import uring.copyFromNative
 import uring.copyToNative
+import uring.getByte
 
 private const val PORT = 18183
 private val PLAINTEXT = "/plaintext".encodeToByteArray()
@@ -32,6 +33,8 @@ private val LARGE = "/large".encodeToByteArray()
 private val FAIL = "/fail".encodeToByteArray()
 private val HANG = "/hang".encodeToByteArray()
 private val STUBBORN = "/stubborn".encodeToByteArray()
+private val ECHO = "/echo".encodeToByteArray()
+private val COUNT = "/count".encodeToByteArray()
 private val TEXT = "text/plain".encodeToByteArray()
 private val HELLO = "Hello, World!".encodeToByteArray()
 private val BODY = ByteArray(200_000) { (it % 251).toByte() }
@@ -46,6 +49,7 @@ private const val WINDOW_UPDATE = 8
 private const val CONTINUATION = 9
 private const val END_STREAM = 1
 private const val END_HEADERS = 4
+private const val PADDED = 8
 
 // What h2spec does not cover: streams that run at once, a body that waits for the windows, failures, resets, stopping,
 // HEAD, and frames split anywhere. Run by scripts/check-uring.sh.
@@ -64,6 +68,16 @@ fun main() {
                 request.pathEquals(LARGE) -> response.respond(200, null, BODY)
                 request.pathEquals(FAIL) -> error("a failing HTTP/2 handler")
                 request.pathEquals(STUBBORN) -> withContext(NonCancellable) { delay(400) }
+                request.pathEquals(ECHO) -> response.respond(200, null, request.readBody())
+                request.pathEquals(COUNT) -> {
+                    var length = 0L
+                    var sum = 0L
+                    while (request.receiveBody()) {
+                        for (i in 0 until request.bodyLength) sum += getByte(request.bodyAddress + i)
+                        length += request.bodyLength
+                    }
+                    response.respond(200, null, "$length $sum".encodeToByteArray())
+                }
                 request.pathEquals(HANG) -> try {
                     awaitCancellation()
                 } finally {
@@ -78,7 +92,7 @@ fun main() {
     handlerFailureResetsItsStream()
     resetCancelsHandler(hangCancelled)
     resetHandlersCount()
-    bodyIsRefused()
+    bodies()
     framesSplitAnywhere()
     headHasNoContent()
     manyStreams()
@@ -224,13 +238,74 @@ private fun resetHandlersCount() = H2().use { c ->
     check(c.responses(203).single().second.text == "Hello, World!")
 }
 
-// As over HTTP/1.1, a request with a body is refused. What it took of the windows is given back.
-private fun bodyIsRefused() = H2().use { c ->
-    c.request(1, "/plaintext", method = "POST", end = false, extra = listOf("content-length" to "3"))
-    c.frame(DATA, END_STREAM, 1, "abc".encodeToByteArray())
-    var credit = 0
-    val response = c.responses(1) { if (it.type == WINDOW_UPDATE && it.stream == 0) credit += int32(it.payload) }.single()
-    check(response.second.status == 400 && credit == 3) { "${response.second.status}, $credit" }
+// Bodies as DATA brings them, padded too, and past the windows, which open again as the handler reads. The limit,
+// with content-length and without; a body the handler leaves: dropped while small, cut short with RST_STREAM NO_ERROR
+// when larger (8.1); a handler that does not read, which holds back no other stream; and a client that sends past a
+// stream's window (6.9.1).
+private fun bodies() {
+    H2().use { c ->
+        c.request(1, "/echo", method = "POST", end = false)
+        c.frame(DATA, 0, 1, "hello ".encodeToByteArray())
+        c.frame(DATA, PADDED, 1, byteArrayOf(3) + "wor".encodeToByteArray() + ByteArray(3))
+        c.frame(DATA, END_STREAM, 1, "ld".encodeToByteArray())
+        val echoed = c.responses(1).single().second
+        check(echoed.status == 200 && echoed.text == "hello world") { "${echoed.status} ${echoed.text}" }
+        // The limit, 1 MiB, with content-length and without, on one connection.
+        val size = 1 shl 20
+        val sum = (0 until size).sumOf { (it % 251).toByte().toLong() }
+        for ((id, length) in listOf(3 to listOf("content-length" to "$size"), 5 to emptyList())) {
+            c.request(id, "/count", method = "POST", end = false, extra = length)
+            check(c.upload(id, size).isEmpty())
+            val counted = c.responses(id).single().second
+            check(counted.status == 200 && counted.text == "$size $sum") { "${counted.status} ${counted.text}" }
+        }
+        // Above it: refused before the handler, or once the handler has read that far.
+        c.request(7, "/count", method = "POST", end = false, extra = listOf("content-length" to "${size + 1}"))
+        check(c.statusAndReset(7) == "413 0") { "content-length above the limit" }
+        // The body goes on: the client is asked to stop. Had it ended, the 413 would have ended the stream.
+        c.request(9, "/count", method = "POST", end = false)
+        check(c.statusAndReset(9, c.upload(9, size + 1, end = false)) == "413 0") { "a body above the limit" }
+    }
+    H2().use { c ->
+        // A small body the handler leaves: the stream ends as the client meant, and the windows open for it.
+        c.request(1, "/plaintext", method = "POST", end = false, extra = listOf("content-length" to "10"))
+        check(c.responses(1).single().second.status == 200)
+        val window = c.connectionWindow
+        c.frame(DATA, END_STREAM, 1, ByteArray(10))
+        c.connectionWindow -= 10
+        c.frame(PING, 0, 0, ByteArray(8))
+        while (true) {
+            val f = c.next()
+            check(f.type != RST_STREAM) { "a small body left was cut short" }
+            if (f.type == PING) break
+        }
+        check(c.connectionWindow == window) { "credit ${c.connectionWindow - window + 10}" }
+        // A larger one, said by content-length or sent, is cut short.
+        c.request(3, "/plaintext", method = "POST", end = false, extra = listOf("content-length" to "100000"))
+        check(c.statusAndReset(3) == "200 0") { "a larger body left" }
+        c.request(5, "/plaintext", method = "POST", end = false)
+        check(c.responses(5).single().second.status == 200)
+        check(c.statusAndReset(5, c.upload(5, 100_000)) == "0 0") { "a body sent on" }
+        c.request(7, "/plaintext")
+        check(c.responses(7).single().second.text == "Hello, World!")
+    }
+    H2().use { c ->
+        // A handler that does not read for a while takes the whole of its stream's window, and no more.
+        c.request(1, "/slow", method = "POST", end = false)
+        check(c.upload(1, 65535, end = false).isEmpty())
+        c.request(3, "/count", method = "POST", end = false)
+        check(c.upload(3, 300_000).isEmpty()) { "an upload held back by a stream whose handler does not read" }
+        // Stream 3's answer comes first.
+        val (counted, slow) = c.responses(3, 1).also { r -> check(r.map { it.first } == listOf(3, 1)) { "held back" } }
+        check(counted.second.text.startsWith("300000 ") && slow.second.text == "slow") { counted.second.text }
+        // A byte past the stream's window: the stream ends, the connection serves on.
+        c.request(5, "/slow", method = "POST", end = false)
+        check(c.upload(5, 65535, end = false).isEmpty())
+        c.frame(DATA, 0, 5, ByteArray(1))
+        check(c.statusAndReset(5) == "0 3") { "past the window" } // FLOW_CONTROL_ERROR
+        c.request(7, "/plaintext")
+        check(c.responses(7).single().second.text == "Hello, World!")
+    }
 }
 
 // A frame split across reads, even its header, and a header block split across CONTINUATION frames.
@@ -332,8 +407,9 @@ private fun stopEndsWithGoAway() {
 // shut, does not hold it. The checks run at once.
 private fun idleEndsWithGoAway() {
     val server = Server(UringConfig(port = PORT, threads = 1)) {
-        it.serveHttp(HttpTimeouts(requestHead = 300.milliseconds, idle = 1.seconds)) { request, response ->
+        it.serveHttp(HttpTimeouts(requestHead = 300.milliseconds, idle = 1.seconds, requestBody = 500.milliseconds)) { request, response ->
             when {
+                request.pathEquals(ECHO) -> response.respond(200, null, request.readBody())
                 request.pathEquals(SLOW) -> {
                     delay(1500)
                     response.respond(200, null, "slow".encodeToByteArray())
@@ -357,6 +433,8 @@ private fun idleEndsWithGoAway() {
         check(nextOrNull() == null)
         return after
     }
+    // Large responses are timed from what the server must have seen first: TCP may hold the end of one back for a
+    // while (some 200 ms when it is a little larger than what the client's receive window has room for).
     fun Duration.idle(what: String) = check(this in 900.milliseconds..5.seconds) { "$what: GOAWAY after $this" }
     fun noGoAway(f: Frame) = check(f.type != GOAWAY) { "GOAWAY before the response" }
     val checks = listOf(
@@ -383,18 +461,32 @@ private fun idleEndsWithGoAway() {
             }
         },
         {
-            val start = TimeSource.Monotonic.markNow()
             H2().use { c ->
+                // Answered at once, since the handler does not read the body, which never comes.
                 c.request(1, "/plaintext", end = false)
-                c.goAway(1, start).idle("a request left open")
+                check(c.responses(1) { f -> noGoAway(f) }.single().second.status == 200)
+                c.goAway(1, TimeSource.Monotonic.markNow()).idle("a request left open")
             }
         },
         {
             H2().use { c ->
+                // HttpTimeouts.requestBody: a body that stops gets 408, and the stream is cut short.
+                val start = TimeSource.Monotonic.markNow()
+                c.request(1, "/echo", method = "POST", end = false)
+                c.frame(DATA, 0, 1, "abc".encodeToByteArray())
+                check(c.statusAndReset(1) == "408 0")
+                val after = start.elapsedNow()
+                check(after in 450.milliseconds..1500.milliseconds) { "408 after $after" }
+                c.goAway(1, TimeSource.Monotonic.markNow()).idle("after a body that stopped")
+            }
+        },
+        {
+            H2().use { c ->
+                val start = TimeSource.Monotonic.markNow()
                 c.request(1, "/large")
                 var received = 0
                 while (received < 65535) c.next().let { if (it.type == DATA) received += it.payload.size }
-                c.goAway(1, TimeSource.Monotonic.markNow()).idle("a response whose window stays shut")
+                c.goAway(1, start).idle("a response whose window stays shut")
             }
         },
         {
@@ -402,6 +494,7 @@ private fun idleEndsWithGoAway() {
                 // Windows that open a frame at a time: the response takes longer than the timeout, and ends.
                 c.request(1, "/large")
                 val start = TimeSource.Monotonic.markNow()
+                var opened = start
                 var received = 0
                 var window = 65535
                 while (received < BODY.size) {
@@ -411,13 +504,14 @@ private fun idleEndsWithGoAway() {
                     received += f.payload.size
                     if (received == window && received < BODY.size) {
                         Thread.sleep(300)
+                        opened = TimeSource.Monotonic.markNow()
                         c.windowUpdate(0, 16384)
                         c.windowUpdate(1, 16384)
                         window += 16384
                     }
                 }
                 check(start.elapsedNow() > 2.seconds)
-                c.goAway(1, TimeSource.Monotonic.markNow()).idle("after a slow response")
+                c.goAway(1, opened).idle("after a slow response")
             }
         },
     )
@@ -453,6 +547,10 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
     private val fields = HeaderList()
     private val scratch = NativeMemory.allocate(65536)
 
+    // What the server lets this client send on the connection, from the WINDOW_UPDATE frames read so far, which are
+    // not returned. The server opens it at once to the windows of all its streams.
+    var connectionWindow = 65535L
+
     init {
         if (handshake) {
             out.write(PREFACE)
@@ -471,30 +569,74 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
     fun windowUpdate(id: Int, increment: Int) = frame(WINDOW_UPDATE, 0, id, int32(increment))
 
     // The next frame that is not about the connection's own settings, or null at the end. A PING is answered.
+    // The next frame, whatever it is: SETTINGS and PING are acknowledged, and the connection's window kept.
+    fun read(): Frame? {
+        val header = ByteArray(9)
+        try {
+            input.readFully(header)
+        } catch (_: java.io.EOFException) {
+            return null
+        }
+        val length = ((header[0].toInt() and 0xFF) shl 16) or ((header[1].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
+        val payload = ByteArray(length).also { input.readFully(it) }
+        val f = Frame(header[3].toInt(), header[4].toInt() and 0xFF, int32(header, 5) and 0x7FFFFFFF, payload)
+        when {
+            f.type == WINDOW_UPDATE && f.stream == 0 -> connectionWindow += int32(payload)
+            f.type == SETTINGS && f.flags == 0 -> frame(SETTINGS, 1, 0, ByteArray(0))
+            f.type == PING && f.flags == 0 -> frame(PING, 1, 0, f.payload)
+        }
+        return f
+    }
+
+    // The next frame but SETTINGS and the connection's WINDOW_UPDATE.
     fun nextOrNull(): Frame? {
         while (true) {
-            val header = ByteArray(9)
-            try {
-                input.readFully(header)
-            } catch (_: java.io.EOFException) {
-                return null
-            }
-            val length = ((header[0].toInt() and 0xFF) shl 16) or ((header[1].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
-            val payload = ByteArray(length).also { input.readFully(it) }
-            val f = Frame(header[3].toInt(), header[4].toInt() and 0xFF, int32(header, 5) and 0x7FFFFFFF, payload)
-            when {
-                f.type == SETTINGS && f.flags == 0 -> frame(SETTINGS, 1, 0, ByteArray(0))
-                f.type == SETTINGS -> {}
-                f.type == PING && f.flags == 0 -> {
-                    frame(PING, 1, 0, f.payload)
-                    return f
-                }
-                else -> return f
-            }
+            val f = read() ?: return null
+            if (f.type != SETTINGS && !(f.type == WINDOW_UPDATE && f.stream == 0)) return f
         }
     }
 
     fun next(): Frame = nextOrNull() ?: error("the connection ended")
+
+    // Sends [size] bytes of body on [id] as the windows let it, with END_STREAM if [end]: the frames of streams that came
+    // meanwhile, up to a RST_STREAM on [id], which ends the upload. Windows open by the server's WINDOW_UPDATE frames.
+    fun upload(id: Int, size: Int, end: Boolean = true): List<Frame> {
+        var stream = 65535L
+        var sent = 0
+        val frames = ArrayList<Frame>()
+        while (sent < size) {
+            val n = minOf(16384L, connectionWindow, stream, (size - sent).toLong()).toInt()
+            if (n <= 0) {
+                val f = read() ?: error("the connection ended")
+                when {
+                    f.type == WINDOW_UPDATE && f.stream == id -> stream += int32(f.payload)
+                    f.stream != 0 && f.type != WINDOW_UPDATE -> {
+                        frames.add(f)
+                        if (f.type == RST_STREAM && f.stream == id) return frames
+                    }
+                }
+                continue
+            }
+            frame(DATA, if (end && sent + n == size) END_STREAM else 0, id, ByteArray(n) { ((sent + it) % 251).toByte() })
+            connectionWindow -= n
+            stream -= n
+            sent += n
+        }
+        return frames
+    }
+
+    // The status of the response on [id], 0 when none comes, and the code of the RST_STREAM after it: in [seen], or
+    // in the frames after them.
+    fun statusAndReset(id: Int, seen: List<Frame> = emptyList()): String {
+        var status = 0
+        val frames = seen.iterator()
+        while (true) {
+            val f = if (frames.hasNext()) frames.next() else next()
+            if (f.stream != id) continue
+            if (f.type == HEADERS) status = Response().also { headers(f.payload, it) }.status
+            if (f.type == RST_STREAM) return "$status ${int32(f.payload)}"
+        }
+    }
 
     // Reads until each of [ids] has ended: the streams in the order they did.
     fun responses(vararg ids: Int, other: (Frame) -> Unit = {}): List<Pair<Int, Response>> {

@@ -25,6 +25,7 @@ import kotlinx.coroutines.runBlocking
 import uring.Server
 import uring.TcpConnection
 import uring.UringConfig
+import uring.getByte
 
 private const val PORT = 18182
 private const val GET = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
@@ -67,6 +68,8 @@ fun main() {
     connectionField()
     lastResponseIsWhole()
     timeouts()
+    bodies()
+    largeBodies()
     println("HTTP checks passed")
 }
 
@@ -331,6 +334,175 @@ private fun timeouts() {
     checks.map { thread { runCatching(it).onFailure { failures.compareAndSet(null, it) } } }.forEach { it.join() }
     failures.get()?.let { throw it }
     runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+}
+
+// Request bodies (RFC 9112, 6 and 7.1), split anywhere: of a length, chunked with extensions and trailers, framings
+// that could be read two ways refused, 100 (Continue), a body the handler leaves, the limit, and a client that stops.
+private fun bodies() {
+    val echo = "/echo".encodeToByteArray()
+    val server = Server(UringConfig(port = 0)) {
+        it.serveHttp(HttpTimeouts(requestBody = 300.milliseconds), maxRequestBody = 100_000) { request, response ->
+            if (request.pathEquals(echo)) response.respond(200, null, request.readBody()) else response.respond(200, null, OK)
+        }
+    }.started()
+    fun open() = Socket("127.0.0.1", server.port).apply {
+        soTimeout = 5000
+        tcpNoDelay = true
+    }
+    fun exchange(vararg pieces: String): String = open().use { socket ->
+        for ((i, piece) in pieces.withIndex()) {
+            if (i > 0) Thread.sleep(20)
+            socket.send(piece)
+        }
+        socket.shutdownOutput()
+        socket.rest()
+    }
+    fun ok(body: String, last: Boolean = false) =
+        "HTTP/1.1 200 OK\r\n$DATE${if (last) "Connection: close\r\n" else ""}Content-Length: ${body.length}\r\n\r\n$body"
+    val post = "POST /echo HTTP/1.1\r\nHost: a\r\n"
+    val chunked = post + "Transfer-Encoding: chunked\r\n\r\n"
+
+    // Split at every byte, the request after it too.
+    for (request in listOf(
+        post + "Content-Length: 11\r\n\r\nhello world",
+        chunked + "5;a=b;c=\"d\\\"e\"\r\nhello\r\n6 ; x\r\n world\r\n0\r\nT: v\r\nU:\r\n\r\n",
+    )) {
+        val whole = request + GET
+        for (at in 1 until whole.length) {
+            val answer = exchange(whole.substring(0, at), whole.substring(at))
+            check(answer == ok("hello world") + KEPT) { "split at $at of ${request.take(40)}: $answer" }
+        }
+    }
+    check(exchange("POST /echo HTTP/1.0\r\nContent-Length: 2\r\n\r\nhi") == ok("hi", last = true))
+    check(exchange(post + "Transfer-Encoding: Chunked\r\n\r\n0\r\n\r\n" + GET) == ok("") + KEPT)
+
+    fun statuses(vararg pieces: String) = Regex("HTTP/1.1 (\\d+)").findAll(exchange(*pieces)).joinToString(" ") { it.groupValues[1] }
+    val length = post + "Content-Length: "
+    for ((pieces, expected) in listOf(
+        // Framing the head already says is wrong, before the handler.
+        listOf(post + "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n") to "400",
+        listOf(post + "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") to "400",
+        listOf(post + "Transfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n") to "501",
+        listOf(post + "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") to "501",
+        listOf(post + "Transfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n") to "400",
+        listOf(post + "Transfer-Encoding: gzip\r\n\r\n") to "400",
+        listOf(post + "Transfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n") to "400",
+        listOf(post + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") to "400",
+        listOf(post + "Transfer-Encoding:\r\n\r\n") to "400",
+        listOf(post + "Transfer-Encoding: chunked;q=1\r\n\r\n0\r\n\r\n") to "400",
+        listOf("POST /echo HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") to "400",
+        listOf(length + "2\r\nContent-Length: 2\r\n\r\nhi") to "400",
+        listOf(length + "2, 2\r\n\r\nhi") to "400",
+        listOf(length + "+2\r\n\r\nhi") to "400",
+        listOf(length + "0x2\r\n\r\nhi") to "400",
+        listOf(length + "\r\n\r\n") to "400",
+        listOf(length + "1234567890123456789\r\n\r\n") to "400",
+        listOf(length + "100001\r\n\r\n") to "413",
+        listOf(length + "100000\r\n\r\n" + "x".repeat(100_000) + GET) to "200 200",
+        listOf(length + "0\r\n\r\n" + GET) to "200 200",
+        // Chunks that do not follow 7.1, found as the handler reads them.
+        listOf(chunked + "5\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "5\r\nhello\n0\r\n\r\n") to "400",
+        listOf(chunked + "5\r\nhelloXY0\r\n\r\n") to "400",
+        listOf(chunked + "5 \r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "5;\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "5;a=\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "5;a=\"b\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "5;a b\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "0x5\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "-5\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "1".repeat(20) + "\r\n") to "400",
+        listOf(chunked + "0\r\nT v\r\n\r\n") to "400",
+        listOf(chunked + "0\r\nT: v\n\r\n") to "400",
+        listOf(chunked + "0\r\nT: " + "v".repeat(9000) + "\r\n\r\n") to "431",
+        listOf(chunked + "5;" + "a".repeat(9000) + "\r\nhello\r\n0\r\n\r\n") to "400",
+        listOf(chunked + "186a1\r\n") to "413",
+        listOf(chunked + "c350\r\n" + "x".repeat(50_000) + "\r\nc351\r\n") to "413",
+        listOf(chunked + "c350\r\n" + "x".repeat(50_000) + "\r\nc350\r\n" + "x".repeat(50_000) + "\r\n0\r\n\r\n") to "200",
+        // The client ends before its body does.
+        listOf(length + "10\r\n\r\nabc") to "400",
+        listOf(chunked + "5\r\nhello\r\n0\r\n") to "400",
+        // A body the handler does not read: dropped while small, the connection closed after a larger one.
+        listOf("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n01234", "56789$GET") to "200 200",
+        listOf("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 70000\r\n\r\n" + "x".repeat(70_000) + GET) to "200",
+        listOf("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n$GET") to "200",
+    )) {
+        val answer = statuses(*pieces.toTypedArray())
+        check(answer == expected) { "${pieces.joinToString("|").take(100)}: $answer, not $expected" }
+    }
+    check(exchange("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 70000\r\n\r\n" + "x".repeat(70_000)) == LAST)
+
+    // 100 (Continue) once the handler reads, before the body: not when it has come, not in HTTP/1.0, not when the
+    // handler answers without reading, which closes the connection, since the client may not send the body.
+    val expect = "Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+    open().use { socket ->
+        repeat(2) {
+            socket.send(post + expect)
+            check(String(socket.getInputStream().readNBytes(25)) == "HTTP/1.1 100 Continue\r\n\r\n")
+            socket.send("hello")
+            check(String(socket.getInputStream().readNBytes(ok("hello").length)).dated() == ok("hello"))
+        }
+    }
+    check(exchange(post + expect + "hello" + GET) == ok("hello") + KEPT)
+    check(exchange("POST /echo HTTP/1.0\r\n" + expect, "hello") == ok("hello", last = true))
+    check(exchange("POST / HTTP/1.1\r\nHost: a\r\n" + expect) == LAST)
+
+    // A client that stops sending its body gets 408 once requestBody has passed, and the connection closes.
+    open().use { socket ->
+        val start = TimeSource.Monotonic.markNow()
+        socket.send(length + "10\r\n\r\nabc")
+        val answer = String(socket.getInputStream().readAllBytes())
+        val after = start.elapsedNow()
+        check(answer.startsWith("HTTP/1.1 408 Request Timeout\r\n") && "Connection: close" in answer) { answer }
+        check(after in 250.milliseconds..1500.milliseconds) { "408 after $after" }
+    }
+    runBlocking { check(server.stop(5.seconds, 10.seconds)) }
+}
+
+// A body much larger than the input buffers, read where it lies, of a length and chunked, over one connection; the
+// head can still be read after it.
+private fun largeBodies() {
+    val name = "x-name".encodeToByteArray()
+    val server = Server(UringConfig(port = 0)) {
+        it.serveHttp(maxRequestBody = Long.MAX_VALUE) { request, response ->
+            var length = 0L
+            var sum = 0L
+            while (request.receiveBody()) {
+                for (i in 0 until request.bodyLength) sum += getByte(request.bodyAddress + i)
+                length += request.bodyLength
+            }
+            response.respond(200, null, "$length $sum ${request.header(name)}".encodeToByteArray())
+        }
+    }.started()
+    val size = 48 shl 20
+    val body = ByteArray(1 shl 20) { (it % 251).toByte() }
+    val sum = body.sumOf { it.toLong() } * (size / body.size)
+    Socket("127.0.0.1", server.port).use { socket ->
+        socket.soTimeout = 10_000
+        val writer = thread {
+            val out = socket.getOutputStream().buffered(1 shl 16)
+            out.write("POST / HTTP/1.1\r\nHost: a\r\nX-Name: length\r\nContent-Length: $size\r\n\r\n".encodeToByteArray())
+            repeat(size / body.size) { out.write(body) }
+            out.write("POST / HTTP/1.1\r\nHost: a\r\nX-Name: chunked\r\nTransfer-Encoding: chunked\r\n\r\n".encodeToByteArray())
+            repeat(size / body.size) {
+                out.write("${body.size.toString(16)}\r\n".encodeToByteArray())
+                out.write(body)
+                out.write("\r\n".encodeToByteArray())
+            }
+            out.write("0\r\n\r\n".encodeToByteArray())
+            out.flush()
+            socket.shutdownOutput()
+        }
+        val answer = socket.rest()
+        writer.join()
+        val expected = listOf("length", "chunked").joinToString("") {
+            val text = "$size $sum $it"
+            "HTTP/1.1 200 OK\r\n${DATE}Content-Length: ${text.length}\r\n\r\n$text"
+        }
+        check(answer == expected) { answer }
+    }
+    runBlocking { check(server.stop(5.seconds, 10.seconds)) }
 }
 
 private fun stopping(

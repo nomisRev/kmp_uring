@@ -82,12 +82,27 @@ they end. `Server.stop()` sends GOAWAY and lets the streams already started fini
 146 of 147. The one failure sends an HTTP/1.1-like line instead of the preface and expects an HTTP/2 GOAWAY; this
 port answers it as HTTP/1.1, with 400. No Upgrade from HTTP/1.1, push or priorities.
 
-A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head
-has not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60
+A handler reads a request's body with `request.receiveBody()`, a part at a time where it lies in the receive buffer, so
+an upload of any size needs no buffer of its own, or whole into an array with `readBody(limit)`. Over HTTP/1.1 a body
+comes with Content-Length or chunked (RFC 9112, 6 and 7.1), its chunk extensions and trailers read and dropped, and
+`Expect: 100-continue` is answered when the handler first waits for the body, so one that answers without it spares
+the client the upload. Transfer-Encoding with Content-Length, in HTTP/1.0, or without chunked last is refused with 400,
+another coding than chunked with 501. Each server has a limit, `serveHttp(maxRequestBody = ...)`, by default 1 MiB as
+nginx's: a body above it gets 413, before the handler when its length is said, else when the handler reads past it.
+What a handler leaves of a body is read and dropped up to 64 KiB, so the connection serves on; more ends it after the
+response. Over HTTP/2 the handler starts at the request's head, and a stream keeps what its handler has not read yet,
+at most its window of 64 KiB, which opens again as the handler reads. The connection's window has room for the windows
+of all 100 streams, so a handler that does not read holds back its own upload and no other. What a handler leaves is
+dropped while small, and a larger rest ends the stream with RST_STREAM NO_ERROR (RFC 9113, 8.1). `scripts/edge.sh`
+sends bodies of 1 MiB, also chunked, with 100-continue, over HTTP/2 and over HTTPS, and of 2 MiB.
+
+A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head has
+not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60
 seconds after the last response. HTTP/2 counts those 60 seconds while no handler runs and no DATA goes out, so a request
 left open or a flow-control window kept shut does not hold the connection either, and a GOAWAY ends it. A handler takes
-as long as it takes. `UringConfig.sendTimeout` (60 seconds) ends a connection whose output makes no progress, as to a
-client that reads nothing, which also gives back the buffers it held.
+as long as it takes, but a body that stops coming for 60 seconds while the handler waits for it is answered with 408.
+`UringConfig.sendTimeout` (60 seconds) ends a connection whose output makes no progress, as to a client that reads
+nothing, which also gives back the buffers it held.
 
 With `TLS_CERT` and `TLS_KEY`, PEM files, the app serves HTTPS on a second port, `TLS_PORT` (8443): HTTP/2 or HTTP/1.1
 as ALPN agrees, with the same handler. TLS is the system's OpenSSL 3 (`libssl.so.3`), loaded when a server with
@@ -107,7 +122,7 @@ client certificates, SNI with several certificates, and OCSP stapling. A handsha
 `Server.stop()` drains the active HTTP handlers, cancels the ones left after its grace period, and waits for their
 cleanup. `Server.join()` only waits. Call both outside the proactors. See the
 [core lifecycle and performance notes](uring/README.md) for TCP handlers and cancelled sends.
-Request bodies (refused with 400, on HTTP/2 too), chunked responses and a client remain unimplemented.
+Chunked responses and a client remain unimplemented.
 
 ## Running
 

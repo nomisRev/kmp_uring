@@ -21,13 +21,16 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
     /** The HTTP/2 stream this responds on, or null on HTTP/1.1. */
     internal var stream: Http2Stream? = null
 
+    /** The input of the HTTP/1.1 connection, which says whether the connection can go on after the body. */
+    @PublishedApi internal var input: Http1Input? = null
+
     /**
      * Writes the whole response: status line, Date, Content-Type when given, Content-Length and [body]. On HTTP/2 the
      * response is the stream's only one, and the windows of flow control may let [body] out later: it is copied then.
      */
     fun respond(status: Int, contentType: ByteArray?, body: ByteArray) {
         stream?.let { return it.owner.respond(it, status, contentType, body) }
-        if (connection.isClosing) last = true
+        if (connection.isClosing || input?.keepsConnection() == false) last = true
         val line = statusLine(status)
         val date = httpDate()
         var digits = 1
@@ -78,7 +81,9 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
         val CRLFCRLF = "\r\n\r\n".encodeToByteArray()
         val REASONS = mapOf(
             200 to "OK", 201 to "Created", 204 to "No Content", 400 to "Bad Request", 401 to "Unauthorized",
-            404 to "Not Found", 431 to "Request Header Fields Too Large", 500 to "Internal Server Error",
+            403 to "Forbidden", 404 to "Not Found", 405 to "Method Not Allowed", 408 to "Request Timeout",
+            413 to "Content Too Large", 415 to "Unsupported Media Type", 431 to "Request Header Fields Too Large",
+            500 to "Internal Server Error", 501 to "Not Implemented",
         )
 
         // Built once, read by every proactor's thread.
@@ -102,6 +107,13 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
 @PublishedApi internal val BAD_REQUEST_RESPONSE = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
 @PublishedApi internal val TOO_LARGE_RESPONSE =
     "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
+@PublishedApi internal val CONTENT_TOO_LARGE_RESPONSE =
+    "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
+@PublishedApi internal val NOT_IMPLEMENTED_RESPONSE =
+    "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
+
+/** What [serveHttp] takes of a request's body at most, unless told otherwise: 1 MiB, as nginx does. */
+const val DEFAULT_MAX_REQUEST_BODY: Long = 1L shl 20
 
 /**
  * How long [serveHttp] waits for a client. A connection closes, without a response, when a request's head has not
@@ -109,11 +121,18 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
  * client cannot hold it by sending slowly or not at all. It closes too when no request comes for [idle] after the last
  * response. HTTP/2 counts [idle] while no handler runs and no DATA goes out, so that a request left open or a window
  * kept shut does not hold the connection either, and a GOAWAY ends it (RFC 9113, 6.8). A handler takes as long as it
- * takes. [Duration.INFINITE] waits for ever; a stalled send ends with [uring.UringConfig.sendTimeout].
+ * takes, but a wait of [HttpRequest.receiveBody] for the next part of the body ends after [requestBody] with 408
+ * (Request Timeout). [Duration.INFINITE] waits for ever; a stalled send ends with [uring.UringConfig.sendTimeout].
  */
-class HttpTimeouts(val requestHead: Duration = 30.seconds, val idle: Duration = 60.seconds) {
+class HttpTimeouts(
+    val requestHead: Duration = 30.seconds,
+    val idle: Duration = 60.seconds,
+    val requestBody: Duration = 60.seconds,
+) {
     init {
-        require(requestHead.isPositive() && idle.isPositive()) { "Timeouts must be positive: $requestHead, $idle" }
+        require(requestHead.isPositive() && idle.isPositive() && requestBody.isPositive()) {
+            "Timeouts must be positive: $requestHead, $idle, $requestBody"
+        }
     }
 
     companion object {
@@ -131,20 +150,26 @@ val HTTP_APPLICATION_PROTOCOLS: List<String> = listOf("h2", "http/1.1")
  *
  * A head is parsed where it lies in the provided buffer, and that buffer goes back to the kernel once every head in
  * it is answered. Only a head split across receives is copied, into a carry buffer, to be parsed whole. Pipelined
- * requests are answered in order and flushed together once no more input is queued. A request with a body is refused:
- * this prototype reads none. Once the server stops, the next response says `Connection: close` and no request is taken
- * after it. One that has arrived behind a response without it is still answered (RFC 9112, 9.6). [timeouts] says how
- * long the client may take.
+ * requests are answered in order and flushed together once no more input is queued. A handler reads a request's body
+ * with [HttpRequest.receiveBody], where it lies too; one longer than [maxRequestBody] is answered with 413 (Content Too
+ * Large). Once the server stops, the next response says `Connection: close` and no request is taken after it. One that
+ * has arrived behind a response without it is still answered (RFC 9112, 9.6). [timeouts] says how long the client may
+ * take.
  */
 suspend inline fun TcpConnection.serveHttp(
     timeouts: HttpTimeouts = HttpTimeouts.DEFAULT,
+    maxRequestBody: Long = DEFAULT_MAX_REQUEST_BODY,
     crossinline handler: suspend (HttpRequest, HttpResponse) -> Unit,
 ) {
-    if (applicationProtocol == "h2") return serveHttp2(0, timeouts) { request, response -> handler(request, response) }
+    require(maxRequestBody >= 0) { "A negative limit: $maxRequestBody" }
+    if (applicationProtocol == "h2") {
+        return serveHttp2(0, timeouts, maxRequestBody) { request, response -> handler(request, response) }
+    }
     val request = HttpRequest()
     val response = HttpResponse(this)
-    var carry = 0L
-    var carryLength = 0
+    val input = Http1Input(this, response, timeouts, maxRequestBody)
+    request.body = input
+    response.input = input
     // The first request's head is due from now. Its deadline is not moved by what comes of it: only by a whole head.
     setInputDeadline(timeouts.requestHead)
     var due = HEAD_DUE
@@ -154,67 +179,85 @@ suspend inline fun TcpConnection.serveHttp(
         val n = prefaceMatched(chunkAddress, chunkLength, preface)
         if (n < 0) break
         if (preface + n == PREFACE_LENGTH) {
-            return serveHttp2(preface, timeouts) { request, response -> handler(request, response) }
+            return serveHttp2(preface, timeouts, maxRequestBody) { request, response -> handler(request, response) }
         }
         preface += n
         release()
     }
     try {
         if (preface > 0) {
-            carry = NativeMemory.allocate(MAX_HEAD.toLong())
-            copyPreface(carry, preface)
-            carryLength = preface
+            input.carry = NativeMemory.allocate(MAX_HEAD.toLong())
+            copyPreface(input.carry, preface)
+            input.carryLength = preface
         }
-        requests@ while (receive(stopOnShutdown = true)) {
-            val address = chunkAddress
-            val length = chunkLength
-            var position = 0
-            while (position < length) {
+        requests@ while (true) {
+            if (!input.held) {
+                if (!receive(stopOnShutdown = true)) break
+                input.take()
+            }
+            // A body read by the handler may have moved the input on to a later chunk.
+            while (input.position < input.length) {
                 val n: Int
-                if (carryLength > 0) {
+                if (input.carryLength > 0) {
                     // Only this head is parsed in the carry. What follows it is parsed where it lies.
-                    val taken = minOf(length, MAX_HEAD - carryLength)
-                    copyMemory(address, carry + carryLength, taken)
-                    n = parseHead(carry, carryLength + taken, request)
+                    val carried = input.carryLength
+                    val taken = minOf(input.length, MAX_HEAD - carried)
+                    copyMemory(input.address, input.carry + carried, taken)
+                    n = parseHead(input.carry, carried + taken, request)
                     if (n == HEAD_INCOMPLETE) {
-                        carryLength += taken
-                        if (carryLength == MAX_HEAD) return refuse(TOO_LARGE_RESPONSE)
-                        position = length
+                        input.carryLength += taken
+                        if (input.carryLength == MAX_HEAD) return refuse(TOO_LARGE_RESPONSE)
+                        input.position = input.length
                         break
                     }
-                    position = n - carryLength
-                    carryLength = 0
+                    if (n > 0) input.position = n - carried
+                    input.carryLength = 0
                 } else {
                     // At most a head's limit, which a receive buffer may hold more than.
-                    n = parseHead(address + position, minOf(length - position, MAX_HEAD), request)
+                    n = parseHead(input.address + input.position, minOf(input.length - input.position, MAX_HEAD), request)
                     if (n == HEAD_INCOMPLETE) break
-                    position += n
+                    if (n > 0) input.position += n
                 }
-                if (n < 0) return refuse(if (n == HEADERS_TOO_LARGE) TOO_LARGE_RESPONSE else BAD_REQUEST_RESPONSE)
-                if (request.hasBody) return refuse(BAD_REQUEST_RESPONSE)
+                if (n < 0) {
+                    return refuse(
+                        when (n) {
+                            HEADERS_TOO_LARGE -> TOO_LARGE_RESPONSE
+                            NOT_IMPLEMENTED -> NOT_IMPLEMENTED_RESPONSE
+                            else -> BAD_REQUEST_RESPONSE
+                        },
+                    )
+                }
+                // Not read at all: the client may wait for 100 (Continue), and the connection does not go on after it.
+                if (request.contentLength > input.maxBody) return refuse(CONTENT_TOO_LARGE_RESPONSE)
                 // The head has come: the handler has no deadline.
                 if (due != NOTHING_DUE) {
                     setInputDeadline(Duration.INFINITE)
                     due = NOTHING_DUE
                 }
+                input.begin(request, n)
                 response.written = false
                 response.last = !request.keepAlive
                 response.head = request.methodIs(HEAD_METHOD)
-                handler(request, response)
+                try {
+                    handler(request, response)
+                } catch (refused: HttpException) {
+                    if (!response.written) response.respond(refused.status, null, EMPTY)
+                }
                 if (!response.written) response.respond(500, null, EMPTY)
-                if (response.last) break@requests
+                // What is left of the body is read past, if the response let the connection go on.
+                if (response.last || input.state != BODY_DONE && !input.discard()) break@requests
             }
-            val rest = length - position
+            val rest = input.length - input.position
             if (rest > 0) {
                 if (rest >= MAX_HEAD) return refuse(TOO_LARGE_RESPONSE)
-                if (carry == 0L) carry = NativeMemory.allocate(MAX_HEAD.toLong())
-                copyMemory(address + position, carry, rest)
-                carryLength = rest
+                if (input.carry == 0L) input.carry = NativeMemory.allocate(MAX_HEAD.toLong())
+                copyMemory(input.address + input.position, input.carry, rest)
+                input.carryLength = rest
             }
-            release()
+            input.releaseChunk()
             if (pendingOutput > 0 && (!hasMoreInput || pendingOutput >= FLUSH_AT)) flush()
             // A head is due once part of it is here, the next request once the responses are sent.
-            if (carryLength > 0) {
+            if (input.carryLength > 0) {
                 if (due != HEAD_DUE) {
                     setInputDeadline(timeouts.requestHead)
                     due = HEAD_DUE
@@ -227,7 +270,7 @@ suspend inline fun TcpConnection.serveHttp(
         // The last response, and those batched before it.
         if (pendingOutput > 0) flush()
     } finally {
-        if (carry != 0L) NativeMemory.free(carry, MAX_HEAD.toLong())
+        input.free()
     }
 }
 
