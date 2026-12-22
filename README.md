@@ -85,16 +85,16 @@ port answers it as HTTP/1.1, with 400. No Upgrade from HTTP/1.1, push or priorit
 A handler reads a request's body with `request.receiveBody()`, a part at a time where it lies in the receive buffer, so
 an upload of any size needs no buffer of its own, or whole into an array with `readBody(limit)`. Over HTTP/1.1 a body
 comes with Content-Length or chunked (RFC 9112, 6 and 7.1), its chunk extensions and trailers read and dropped, and
-`Expect: 100-continue` is answered when the handler first waits for the body, so one that answers without it spares
-the client the upload. Transfer-Encoding with Content-Length, in HTTP/1.0, or without chunked last is refused with 400,
-another coding than chunked with 501. Each server has a limit, `serveHttp(maxRequestBody = ...)`, by default 1 MiB as
-nginx's: a body above it gets 413, before the handler when its length is said, else when the handler reads past it.
-What a handler leaves of a body is read and dropped up to 64 KiB, so the connection serves on; more ends it after the
-response. Over HTTP/2 the handler starts at the request's head, and a stream keeps what its handler has not read yet,
-at most its window of 64 KiB, which opens again as the handler reads. The connection's window has room for the windows
-of all 100 streams, so a handler that does not read holds back its own upload and no other. What a handler leaves is
-dropped while small, and a larger rest ends the stream with RST_STREAM NO_ERROR (RFC 9113, 8.1). `scripts/edge.sh`
-sends bodies of 1 MiB, also chunked, with 100-continue, over HTTP/2 and over HTTPS, and of 2 MiB.
+`Expect: 100-continue` is answered when the handler first waits for the body, so one that answers without it spares the
+client the upload. Transfer-Encoding with Content-Length, in HTTP/1.0, or without chunked once and last is refused with
+400, and a coding other than chunked with 501. Each server has a limit, `serveHttp(maxRequestBody = ...)`, by default 1
+MiB as nginx's: a body above it gets 413, before the handler when its length is said, else when the handler reads past
+it. What a handler leaves of a body is read and dropped up to 64 KiB, so the connection serves on; more ends it after
+the response. Over HTTP/2 the handler starts at the request's head, and a stream keeps what its handler has not read
+yet, at most its window of 64 KiB, which opens again as the handler reads. The connection's window has room for the
+windows of all 100 streams, so a handler that does not read holds back its own upload and no other. What a handler
+leaves is dropped while small, and a larger rest ends the stream with RST_STREAM NO_ERROR (RFC 9113, 8.1).
+`scripts/edge.sh` sends bodies of 1 MiB, also chunked, with 100-continue, over HTTP/2 and over HTTPS, and of 2 MiB.
 
 A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head has
 not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60
