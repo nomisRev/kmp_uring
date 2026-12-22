@@ -91,10 +91,14 @@ client the upload. Transfer-Encoding with Content-Length, in HTTP/1.0, or withou
 MiB as nginx's: a body above it gets 413, before the handler when its length is said, else when the handler reads past
 it. What a handler leaves of a body is read and dropped up to 64 KiB, so the connection serves on; more ends it after
 the response. Over HTTP/2 the handler starts at the request's head, and a stream keeps what its handler has not read
-yet, at most its window of 64 KiB, which opens again as the handler reads. The connection's window has room for the
-windows of all 100 streams, so a handler that does not read holds back its own upload and no other. What a handler
-leaves is dropped while small, and a larger rest ends the stream with RST_STREAM NO_ERROR (RFC 9113, 8.1).
-`scripts/edge.sh` sends bodies of 1 MiB, also chunked, with 100-continue, over HTTP/2 and over HTTPS, and of 2 MiB.
+yet, in chunks of 16 KiB, at most its window, which starts at 64 KiB and opens again as the handler reads. When a PING
+shows that a stream sent its whole window in a round trip, and its handler then waits for more, the window doubles, as
+gRPC's does, up to 16 MiB for the stream and 16 MiB of growth in all for the connection. So an upload far away is not
+held to 64 KiB a round trip: 16 MiB at a round trip of 100 ms took 27 seconds, and takes 2 to 5 now, as over HTTP/1.1.
+The connection's window has room for the windows of all 100 streams and for that growth, so a handler that does not read
+holds back its own upload and no other. What a handler leaves is dropped while small, and a larger rest ends the stream
+with RST_STREAM NO_ERROR (RFC 9113, 8.1). `scripts/edge.sh` sends bodies of 1 MiB, also chunked, with 100-continue, over
+HTTP/2 and over HTTPS, and of 2 MiB.
 
 A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head has
 not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60

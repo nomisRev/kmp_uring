@@ -98,9 +98,13 @@ private const val MAX_WINDOW = 0x7FFFFFFFL
 private const val MAX_STREAMS = 100
 private const val MAX_BLOCK = 64 * 1024 // a header block, compressed, across its CONTINUATION frames
 private const val MAX_BACKLOG = 1 shl 20 // output that waits for the peer before input is read again
-private const val BODY_BUFFER = 65536 // a stream's body that its handler has not read, at most its window
 private const val CONNECTION_WINDOW = MAX_STREAMS * DEFAULT_WINDOW // as much as all streams may keep at once
 private const val REFUND_AT = 16384 // what a handler reads of a body before the windows are opened by as much
+private const val CHUNK = 16384 // what a stream keeps of a body is taken in chunks of this size, as DATA comes
+private const val FREE_CHUNKS = 4 // chunks a connection keeps for its streams' next bodies
+private const val MAX_STREAM_WINDOW = (1L shl 24) - 1 // what a stream's window grows to at most, 16 MiB
+private const val MAX_GROWTH = 1L shl 24 // what the windows of a connection's streams grow by at most in all
+private const val PROBE = 0x75726E67 // "urng", the first half of the PING that measures a round trip
 
 private val METHOD = ":method".encodeToByteArray()
 private val SCHEME = ":scheme".encodeToByteArray()
@@ -147,15 +151,23 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
     var received = 0L
     var sendWindow = 0L
 
-    // The body as DATA brings it, until the handler reads it: a ring of BODY_BUFFER bytes from [bodyStart], taken
-    // with the first DATA. The part the handler was given, [taken], is read once it asks for the next. What it has
-    // read goes back to the client's windows once there is [REFUND_AT] of it, or nothing left to read.
-    var body = 0L
-    var bodyStart = 0
+    // The body as DATA brings it, until the handler reads it: [chunkCount] chunks of CHUNK bytes in a ring from
+    // [firstChunk], read from [readAt] in the first and filled up to [fillAt] in the last. The part the handler was
+    // given, [taken], is read once it asks for the next. What it has read goes back to the client's windows once there
+    // is [REFUND_AT] of it, or nothing left to read.
+    var chunks = LongArray(0)
+    var firstChunk = 0
+    var chunkCount = 0
+    var readAt = 0
+    var fillAt = 0
     var buffered = 0
     var taken = 0
     var unrefunded = 0
     var receiveWindow = DEFAULT_WINDOW
+
+    // What the window was opened to: DEFAULT_WINDOW, and more once it was seen to hold the body back.
+    var capacity = DEFAULT_WINDOW
+    var windowLimited = false
     var bodyFailed = 0
     var bodyWaiter: CancellableContinuation<Unit>? = null
 
@@ -176,6 +188,8 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
         localClosed = false
         closed = false
         receiveWindow = DEFAULT_WINDOW
+        capacity = DEFAULT_WINDOW
+        windowLimited = false
         bodyFailed = 0
         dropped = 0
         job = null
@@ -197,9 +211,12 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
  * does, what is written waits in a side buffer, since the connection's buffer cannot change under a send.
  *
  * A handler starts once its request's head has come, and reads the body as DATA brings it: each stream keeps what its
- * handler has not read yet, at most its window of 64 KiB, and the windows open again as the handler reads (6.9). The
- * connection's window has room for all streams' windows at once, so that a handler that does not read holds back its
- * own stream's body only, and the memory bodies take stays below 64 KiB a stream. A body that goes on after the
+ * handler has not read yet, at most its window, and the windows open again as the handler reads (6.9). A window starts
+ * at 64 KiB. When a PING shows that the client sent all the window let it within a round trip, and the handler has
+ * read all of it, the window doubles, up to 16 MiB, so that a body is not held to 64 KiB a round trip on a long path;
+ * the windows of a connection's streams grow by 16 MiB at most in all. The connection's window has room for all of
+ * its streams' windows, so that a handler that does not read holds back its own stream's body only. A body is kept in
+ * chunks of 16 KiB as it comes, so that a window takes memory for what is unread only. A body that goes on after the
  * response and the handler's end is dropped while it is small; a larger one is cut short with RST_STREAM NO_ERROR
  * (8.1). When the server stops, a GOAWAY says which streams are still served, and the connection
  * ends after them (6.8).
@@ -231,6 +248,21 @@ internal class Http2Connection(
 
     // What the client may still send on the connection, opened to CONNECTION_WINDOW after the server's SETTINGS (6.9.2).
     private var receiveWindow = CONNECTION_WINDOW
+
+    // What the streams' windows have grown by, and what the connection's window has yet to take back of the growth of
+    // streams that closed: what the handlers read is given back to it after that.
+    private var grown = 0L
+    private var debt = 0L
+
+    // The PING out that measures what the stream [probeId] sends in a round trip, from [probeFrom] of its body.
+    private var probing = false
+    private var probeId = 0
+    private var probeFrom = 0L
+    private var probes = 0
+
+    // Chunks of bodies that were read, for the next.
+    private val freeChunks = LongArray(FREE_CHUNKS)
+    private var freeCount = 0
 
     private var settingsSeen = false
     private var lastStream = 0
@@ -443,6 +475,10 @@ internal class Http2Connection(
                 if (s.received > maxBody) s.bodyFailed = 413 else {
                     keep(s, at, size)
                     kept = size
+                    // A stream that has sent a window's worth may be held back by it.
+                    if (!probing && !s.windowLimited && s.received >= s.capacity && s.capacity < MAX_STREAM_WINDOW &&
+                        grown + debt < MAX_GROWTH
+                    ) probe(s)
                 }
                 wakeBody(s)
             } else s.dropped += size
@@ -457,21 +493,89 @@ internal class Http2Connection(
         }
     }
 
+    // The stream's window holds what it keeps to its capacity, so its chunks do too.
     private fun keep(s: Http2Stream, from: Long, n: Int) {
-        if (s.body == 0L) s.body = NativeMemory.allocate(BODY_BUFFER.toLong())
-        // The stream's window holds what it keeps below BODY_BUFFER.
-        val end = (s.bodyStart + s.buffered) and (BODY_BUFFER - 1)
-        val first = minOf(n, BODY_BUFFER - end)
-        copyMemory(from, s.body + end, first)
-        if (n > first) copyMemory(from + first, s.body, n - first)
+        var at = from
+        var left = n
+        while (left > 0) {
+            if (s.chunkCount == 0 || s.fillAt == CHUNK) addChunk(s)
+            val last = s.chunks[(s.firstChunk + s.chunkCount - 1) % s.chunks.size]
+            val part = minOf(left, CHUNK - s.fillAt)
+            copyMemory(at, last + s.fillAt, part)
+            s.fillAt += part
+            at += part
+            left -= part
+        }
         s.buffered += n
     }
 
-    // The connection's window, for what is not kept.
+    private fun addChunk(s: Http2Stream) {
+        if (s.chunkCount == s.chunks.size) {
+            val bigger = LongArray(maxOf(8, 2 * s.chunks.size))
+            for (i in 0 until s.chunkCount) bigger[i] = s.chunks[(s.firstChunk + i) % s.chunks.size]
+            s.chunks = bigger
+            s.firstChunk = 0
+        }
+        if (s.chunkCount == 0) s.readAt = 0
+        val chunk = if (freeCount > 0) freeChunks[--freeCount] else NativeMemory.allocate(CHUNK.toLong())
+        s.chunks[(s.firstChunk + s.chunkCount) % s.chunks.size] = chunk
+        s.chunkCount++
+        s.fillAt = 0
+    }
+
+    private fun dropFirstChunk(s: Http2Stream) {
+        val chunk = s.chunks[s.firstChunk]
+        if (freeCount < FREE_CHUNKS) freeChunks[freeCount++] = chunk else NativeMemory.free(chunk, CHUNK.toLong())
+        s.firstChunk = (s.firstChunk + 1) % s.chunks.size
+        s.chunkCount--
+        s.readAt = 0
+    }
+
+    // The connection's window, for what is not kept, once it has taken back what closed streams grew by.
     private fun giveBack(n: Int) {
         if (n <= 0) return
-        receiveWindow += n
-        windowUpdate(0, n)
+        val owed = minOf(n.toLong(), debt).toInt()
+        debt -= owed
+        if (n == owed) return
+        receiveWindow += n - owed
+        windowUpdate(0, n - owed)
+    }
+
+    // A PING whose answer says how much of its body [s] sent in a round trip.
+    private fun probe(s: Http2Stream) {
+        probing = true
+        probeId = s.id
+        probeFrom = s.received
+        probes++
+        val out = reserve(FRAME_HEADER + 8)
+        frameHeader(out, 8, PING, 0, 0)
+        put32(out + FRAME_HEADER, PROBE)
+        put32(out + FRAME_HEADER + 4, probes)
+        commit(FRAME_HEADER + 8)
+    }
+
+    // The answer to [probe]. Two thirds of the window in a round trip, as gRPC estimates it: the client sent what the
+    // window let it, and so would send more. The window grows once the handler has read all there is.
+    private fun measured() {
+        probing = false
+        val s = find(probeId) ?: return
+        if (3 * (s.received - probeFrom) < 2 * s.capacity) return
+        s.windowLimited = true
+        if (s.bodyWaiter != null && s.buffered == 0 && !s.remoteClosed) grow(s)
+    }
+
+    // Doubles the window of [s], as far as the stream's and the connection's limits let it. The connection's window
+    // grows as much, to have room for it.
+    private fun grow(s: Http2Stream) {
+        s.windowLimited = false
+        val by = minOf(s.capacity, MAX_STREAM_WINDOW - s.capacity, MAX_GROWTH - grown - debt)
+        if (by <= 0) return
+        s.capacity += by
+        s.receiveWindow += by
+        windowUpdate(s.id, by.toInt())
+        grown += by
+        receiveWindow += by
+        windowUpdate(0, by.toInt())
     }
 
     // 6.2
@@ -629,7 +733,12 @@ internal class Http2Connection(
     private fun ping(flags: Int, id: Int, payload: Long, length: Int) {
         if (id != 0) return connectionError(PROTOCOL_ERROR)
         if (length != 8) return connectionError(FRAME_SIZE_ERROR)
-        if (flags and ACK != 0) return
+        if (flags and ACK != 0) {
+            if (probing && u32(payload) == PROBE.toLong() && u32(payload + 4) == (probes.toLong() and 0xFFFFFFFFL)) {
+                measured()
+            }
+            return
+        }
         val out = reserve(FRAME_HEADER + 8)
         frameHeader(out, 8, PING, ACK, 0)
         copyMemory(payload, out + FRAME_HEADER, 8)
@@ -819,10 +928,15 @@ internal class Http2Connection(
         val r = s.request
         r.bodyLength = 0
         if (s.taken > 0) {
-            s.bodyStart = (s.bodyStart + s.taken) and (BODY_BUFFER - 1)
+            s.readAt += s.taken
             s.buffered -= s.taken
             s.unrefunded += s.taken
             s.taken = 0
+            // A chunk read to its end goes back. The last, which DATA fills, is filled again from its start.
+            if (s.readAt == CHUNK) dropFirstChunk(s) else if (s.buffered == 0) {
+                s.readAt = 0
+                s.fillAt = 0
+            }
         }
         while (true) {
             if (s.bodyFailed != 0) {
@@ -830,8 +944,8 @@ internal class Http2Connection(
             }
             if (s.buffered > 0) {
                 if (s.unrefunded >= REFUND_AT) refund(s)
-                val n = minOf(s.buffered, BODY_BUFFER - s.bodyStart)
-                r.bodyAddress = s.body + s.bodyStart
+                val n = (if (s.chunkCount == 1) s.fillAt else CHUNK) - s.readAt
+                r.bodyAddress = s.chunks[s.firstChunk] + s.readAt
                 r.bodyLength = n
                 s.taken = n
                 return true
@@ -839,6 +953,7 @@ internal class Http2Connection(
             refund(s)
             if (s.remoteClosed) return false
             check(!s.closed && !ended) { "The response ended the stream before its body" }
+            if (s.windowLimited) grow(s)
             val arrived = try {
                 withTimeoutOrNull(timeouts.requestBody) { suspendCancellableCoroutine<Unit> { s.bodyWaiter = it } }
             } finally {
@@ -872,12 +987,9 @@ internal class Http2Connection(
         s.unrefunded += s.buffered
         s.buffered = 0
         s.taken = 0
-        s.bodyStart = 0
         refund(s)
-        if (s.body != 0L) {
-            NativeMemory.free(s.body, BODY_BUFFER.toLong())
-            s.body = 0
-        }
+        while (s.chunkCount > 0) dropFirstChunk(s)
+        s.fillAt = 0
     }
 
     // Whether the rest of a body that nobody reads is dropped as it comes, so that the stream ends as the client
@@ -1003,6 +1115,13 @@ internal class Http2Connection(
         if (s.closed) return
         s.closed = true
         streams.remove(s)
+        // What its window grew by goes back as the connection's window is given back.
+        val extra = s.capacity - DEFAULT_WINDOW
+        if (extra > 0) {
+            grown -= extra
+            debt += extra
+            s.capacity = DEFAULT_WINDOW
+        }
         if (s.blocked) {
             blocked.remove(s)
             s.blocked = false
@@ -1155,6 +1274,7 @@ internal class Http2Connection(
         if (carry != 0L) NativeMemory.free(carry, (FRAME_HEADER + MAX_FRAME).toLong())
         if (block != 0L) NativeMemory.free(block, blockCapacity.toLong())
         if (side != 0L) NativeMemory.free(side, sideCapacity.toLong())
+        while (freeCount > 0) NativeMemory.free(freeChunks[--freeCount], CHUNK.toLong())
     }
 
     private companion object {

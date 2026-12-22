@@ -99,6 +99,7 @@ fun main() {
     check(runBlocking { server.stop(5.seconds) })
     stopEndsWithGoAway()
     idleEndsWithGoAway()
+    windowsGrow()
     println("HTTP/2 checks passed")
 }
 
@@ -277,7 +278,7 @@ private fun bodies() {
         while (true) {
             val f = c.next()
             check(f.type != RST_STREAM) { "a small body left was cut short" }
-            if (f.type == PING) break
+            if (f.type == PING && f.flags == 1) break
         }
         check(c.connectionWindow == window) { "credit ${c.connectionWindow - window + 10}" }
         // A larger one, said by content-length or sent, is cut short.
@@ -306,6 +307,48 @@ private fun bodies() {
         c.request(7, "/plaintext")
         check(c.responses(7).single().second.text == "Hello, World!")
     }
+}
+
+// A window that holds a body back grows, as a PING shows it, while its handler reads all there is (6.9.2): up to its limit
+// of 16 MiB, within the connection's 16 MiB of growth in all, and again on later streams once the connection has taken
+// back what the ones before grew by. One whose handler does not read stays as it was, as does one whose client does not
+// answer the PING.
+private fun windowsGrow() {
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp(maxRequestBody = Long.MAX_VALUE) { request, response ->
+            var length = 0L
+            var sum = 0L
+            if (request.pathEquals(SLOW)) delay(500) else while (request.receiveBody()) {
+                for (i in 0 until request.bodyLength) sum += getByte(request.bodyAddress + i)
+                length += request.bodyLength
+            }
+            response.respond(200, null, "$length $sum".encodeToByteArray())
+        }
+    }.started()
+    val size = 32 shl 20
+    val sum = (0 until size).sumOf { (it % 251).toByte().toLong() }
+    H2().use { c ->
+        for (id in listOf(1, 3, 5)) {
+            c.request(id, "/count", method = "POST", end = false)
+            check(c.upload(id, size).isEmpty())
+            val counted = c.responses(id).single().second
+            check(counted.text == "$size $sum") { counted.text }
+            check(c.uploadWindow in (1L shl 20)..(1L shl 24) - 1) { "stream $id's window grew to ${c.uploadWindow}" }
+        }
+        check(c.maxConnectionWindow <= 100 * 65535L + (1L shl 24)) { "the connection's window: ${c.maxConnectionWindow}" }
+        // A handler that does not read for a while: its window stays as it was.
+        c.request(7, "/slow", method = "POST", end = false)
+        check(c.upload(7, 65535, end = false).isEmpty())
+        c.frame(DATA, 0, 7, ByteArray(1))
+        check(c.statusAndReset(7) == "0 3") { "past the window of a handler that does not read" }
+    }
+    H2(ackPings = false).use { c ->
+        c.request(1, "/count", method = "POST", end = false)
+        check(c.upload(1, 4 shl 20).isEmpty())
+        check(c.responses(1).single().second.text.startsWith("${4 shl 20} "))
+        check(c.uploadWindow == 65535L) { "without answers to PING, the window grew to ${c.uploadWindow}" }
+    }
+    check(runBlocking { server.stop(5.seconds) })
 }
 
 // A frame split across reads, even its header, and a header block split across CONTINUATION frames.
@@ -536,7 +579,7 @@ private class Response {
     val text get() = body.toString()
 }
 
-private class H2(handshake: Boolean = true) : AutoCloseable {
+private class H2(handshake: Boolean = true, private val ackPings: Boolean = true) : AutoCloseable {
     val socket = Socket("127.0.0.1", PORT).apply {
         soTimeout = 5000
         tcpNoDelay = true
@@ -550,6 +593,10 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
     // What the server lets this client send on the connection, from the WINDOW_UPDATE frames read so far, which are
     // not returned. The server opens it at once to the windows of all its streams.
     var connectionWindow = 65535L
+    var maxConnectionWindow = 65535L
+
+    // The largest window the last [upload] had.
+    var uploadWindow = 0L
 
     init {
         if (handshake) {
@@ -568,7 +615,6 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
 
     fun windowUpdate(id: Int, increment: Int) = frame(WINDOW_UPDATE, 0, id, int32(increment))
 
-    // The next frame that is not about the connection's own settings, or null at the end. A PING is answered.
     // The next frame, whatever it is: SETTINGS and PING are acknowledged, and the connection's window kept.
     fun read(): Frame? {
         val header = ByteArray(9)
@@ -581,9 +627,12 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
         val payload = ByteArray(length).also { input.readFully(it) }
         val f = Frame(header[3].toInt(), header[4].toInt() and 0xFF, int32(header, 5) and 0x7FFFFFFF, payload)
         when {
-            f.type == WINDOW_UPDATE && f.stream == 0 -> connectionWindow += int32(payload)
+            f.type == WINDOW_UPDATE && f.stream == 0 -> {
+                connectionWindow += int32(payload)
+                maxConnectionWindow = maxOf(maxConnectionWindow, connectionWindow)
+            }
             f.type == SETTINGS && f.flags == 0 -> frame(SETTINGS, 1, 0, ByteArray(0))
-            f.type == PING && f.flags == 0 -> frame(PING, 1, 0, f.payload)
+            f.type == PING && f.flags == 0 && ackPings -> frame(PING, 1, 0, f.payload)
         }
         return f
     }
@@ -602,6 +651,7 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
     // meanwhile, up to a RST_STREAM on [id], which ends the upload. Windows open by the server's WINDOW_UPDATE frames.
     fun upload(id: Int, size: Int, end: Boolean = true): List<Frame> {
         var stream = 65535L
+        uploadWindow = stream
         var sent = 0
         val frames = ArrayList<Frame>()
         while (sent < size) {
@@ -609,7 +659,10 @@ private class H2(handshake: Boolean = true) : AutoCloseable {
             if (n <= 0) {
                 val f = read() ?: error("the connection ended")
                 when {
-                    f.type == WINDOW_UPDATE && f.stream == id -> stream += int32(f.payload)
+                    f.type == WINDOW_UPDATE && f.stream == id -> {
+                        stream += int32(f.payload)
+                        uploadWindow = maxOf(uploadWindow, stream)
+                    }
                     f.stream != 0 && f.type != WINDOW_UPDATE -> {
                         frames.add(f)
                         if (f.type == RST_STREAM && f.stream == id) return frames

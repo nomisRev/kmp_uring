@@ -166,22 +166,23 @@ across receives or larger than the limit in one, how connections end, request bo
 what a handler leaves, and 96 MiB on one connection), and the timeouts: for a client that sends
 nothing, a head that trickles in, half a preface, a connection left idle, a slow handler and a
 body that stops. HTTP/2 checks cover the HPACK examples of RFC 7541, streams that run at once,
-a response that waits for the flow-control windows, a handler that fails or whose stream is reset,
-handlers that outlive their reset, request bodies (padded, past the windows, above the limit,
-left by the handler, or sent past a stream's window), a handler that does not read, which holds
-back no other stream, frames split byte by byte, HEAD, stopping with GOAWAY, and the GOAWAY of
-an idle connection, also with a request left open, a body that stops or a window kept shut, and
-none while a slow handler runs or windows open slowly. TLS checks, with the JDK as the client
-and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with 25), cover ALPN and its
-refusal, the groups of key exchange, a megabyte both ways, records split every 7 bytes,
-close_notify, key updates, the alert that refuses a renegotiation while the handler waits for
-input, 100 handshakes at once, cleartext sent to the TLS port, the handshake timeout for a
-silent client and for a partial ClientHello, a handshake and a linger while all of the ring's
-timers are taken, a certificate reloaded on two rings, also from a handler and from files that
-do not load, a stop during a handshake, and what `start` says about a missing library, chain or
-matching key. HTTPS checks run the JDK's HTTP client over HTTP/2 and HTTP/1.1: many streams,
-large bodies, uploads with a length and without, at once and above the limit, HEAD and a
-graceful stop.
+a response that waits for the flow-control windows, a handler that fails or whose stream is
+reset, handlers that outlive their reset, request bodies (padded, past the windows, above the
+limit, left by the handler, or sent past a stream's window), a handler that does not read,
+which holds back no other stream, windows that grow while a handler reads, within their limits,
+and not for a client that does not answer PING, frames split byte by byte, HEAD, stopping with
+GOAWAY, and the GOAWAY of an idle connection, also with a request left open, a body that stops
+or a window kept shut, and none while a slow handler runs or windows open slowly. TLS checks,
+with the JDK as the client and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with
+25), cover ALPN and its refusal, the groups of key exchange, a megabyte both ways, records
+split every 7 bytes, close_notify, key updates, the alert that refuses a renegotiation while
+the handler waits for input, 100 handshakes at once, cleartext sent to the TLS port, the
+handshake timeout for a silent client and for a partial ClientHello, a handshake and a linger
+while all of the ring's timers are taken, a certificate reloaded on two rings, also from a
+handler and from files that do not load, a stop during a handshake, and what `start` says about
+a missing library, chain or matching key. HTTPS checks run the JDK's HTTP client over HTTP/2
+and HTTP/1.1: many streams, large bodies, uploads with a length and without, at once and above
+the limit, HEAD and a graceful stop.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine
