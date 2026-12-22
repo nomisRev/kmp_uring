@@ -3,6 +3,7 @@
 name: x86-64
 on:
   push:
+    paths-ignore: ['**.md']
   workflow_dispatch:
 concurrency:
   group: x86-64-${{ github.ref }}

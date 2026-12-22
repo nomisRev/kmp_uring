@@ -103,9 +103,10 @@ Request bodies (refused with 400, on HTTP/2 too), chunked responses and a client
 
 ## Running
 
-Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does), JDK 25 for the build, and an arm64
-Docker engine. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds below: `scripts/servers.sh` runs
-the binaries of the machine's architecture.
+Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does) and JDK 25 for the build. The commands
+below are for arm64. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds: `scripts/servers.sh` runs the
+binaries of the machine's architecture. Docker on an arm64 Mac runs x86-64 through Rosetta, which has no io_uring, so
+`.github/workflows/x86-64.yml` runs the checks, `edge.sh` and `h2spec.sh` on GitHub's x86-64 runners.
 
 ```sh
 scripts/fetch-kron.sh
