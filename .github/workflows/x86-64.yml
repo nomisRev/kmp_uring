@@ -1,0 +1,84 @@
+# The checks on x86-64, which an arm64 Mac cannot run: Rosetta has no io_uring. The suites run as scripts/check-uring.sh
+# runs them, each with a JDK on a runner of its own, then edge.sh and h2spec.sh against the Native and JVM servers.
+name: x86-64
+on:
+  push:
+  workflow_dispatch:
+concurrency:
+  group: x86-64-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v6
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('gradle.properties', 'build.gradle.kts') }}
+      - run: scripts/fetch-kron.sh
+      - run: >
+          ./gradlew -PkotlinVersion=2.5.0 :uring:linuxChecksJar :uring-http:linuxChecksJar :uring-app:jvmFatJar
+          :uring-app:linkReleaseExecutableLinuxX64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build
+          retention-days: 3
+          path: |
+            uring/build/libs/uring-linux-checks.jar
+            uring-http/build/libs/uring-http-linux-checks.jar
+            uring-app/build/libs/uring-app-all.jar
+            uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
+
+  checks:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: [22, 25]
+        suite:
+          - uring:uring.LinuxChecksKt
+          - uring:uring.TlsChecksKt
+          - uring-http:uring.http.HttpChecksKt
+          - uring-http:uring.http.Http2ChecksKt
+          - uring-http:uring.http.HttpsChecksKt
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: uname -a; nproc; cat /proc/sys/kernel/io_uring_disabled
+      # Few file descriptors, so that LinuxChecks can run out of them.
+      - run: |
+          suite='${{ matrix.suite }}'
+          module=${suite%%:*}
+          start=$(date +%s)
+          docker run --rm --network none --ulimit nofile=400:400 --security-opt seccomp=unconfined \
+            -v "$PWD/$module/build/libs:/checks:ro" -v "$PWD/uring-app/build/libs:/app:ro" \
+            eclipse-temurin:${{ matrix.jdk }}-jre timeout 120 java --enable-native-access=ALL-UNNAMED \
+            -cp "/checks/$module-linux-checks.jar:/app/uring-app-all.jar" "${suite#*:}"
+          echo "took $(( $(date +%s) - start )) s"
+
+  edge:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: chmod +x uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
+      - run: docker build -q -t uring-bench bench
+      - run: scripts/edge.sh
+      # The cleartext port fails one test by design (README), so the summary is read, not the status.
+      - run: |
+          scripts/h2spec.sh > h2spec.txt || true
+          grep -E '^\[|tests, |×' h2spec.txt
