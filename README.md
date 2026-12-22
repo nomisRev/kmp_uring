@@ -99,8 +99,9 @@ as X25519. Use an ECDSA P-256 certificate: a full handshake signs once, and `ope
 as fast with P-256 as with RSA-2048. h2spec passes all 146 tests over TLS (`scripts/h2spec.sh` runs both), and
 `scripts/edge.sh` checks ALPN, resumption, the refused versions, ciphers, groups and renegotiation, and load over HTTPS.
 [testssl.sh](https://testssl.sh) 3.2 finds no vulnerability, and only the self-signed certificate of the run caps its
-grade. Not done: kernel TLS (Docker Desktop's kernel is built without it), client certificates, SNI with several
-certificates, OCSP stapling, and reloading a renewed certificate without a restart. A handshake that has not ended after
+grade. `Server.reloadCertificate()` loads a renewed certificate from the same files without a restart: new handshakes
+use it, and connections made before keep theirs. Not done: kernel TLS (Docker Desktop's kernel is built without it),
+client certificates, SNI with several certificates, and OCSP stapling. A handshake that has not ended after
 `TlsConfig.handshakeTimeout` (10 seconds) closes the connection.
 
 `Server.stop()` drains the active HTTP handlers, cancels the ones left after its grace period, and waits for their

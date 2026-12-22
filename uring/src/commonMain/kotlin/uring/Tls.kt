@@ -153,7 +153,11 @@ private inline fun <T> withCString(text: String, block: (Long) -> T): T {
     }
 }
 
-/** One SSL_CTX for all rings of a server. Each ring holds a reference; the last [release] frees it. */
+/**
+ * One SSL_CTX for all rings of a server, until [Server.reloadCertificate] makes another. Each ring holds a reference to
+ * the one its new handshakes use, and each connection's session to the one it was made with; the last [release] frees
+ * it.
+ */
 internal class TlsContext private constructor(
     private val ctx: Long,
     private val protocols: List<String>,
@@ -288,6 +292,8 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
         // The SSL object owns them from here, and frees them with itself.
         LibSsl.SSL_set_bio(ssl, rbio, wbio)
         LibSsl.SSL_set_accept_state(ssl)
+        // OpenSSL keeps the SSL_CTX for the SSL object, but the ALPN callback reads the protocols the context holds.
+        context.retain()
     }
 
     /** Decrypted input: [plainLength] bytes at [plain]. */
@@ -437,6 +443,7 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
 
     fun free() {
         LibSsl.SSL_free(ssl)
+        context.release()
         releasePlain()
         sent()
     }

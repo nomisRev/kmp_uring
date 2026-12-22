@@ -9,6 +9,8 @@ import kotlin.time.TimeSource
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -127,6 +129,7 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
     private val proactors = List(config.threads) { Proactor(it, config, handler) }
 
     private val started = AtomicBoolean(false)
+    private val reloading = Mutex()
 
     /** The port that the server listens on, once it has started. */
     @Volatile
@@ -166,6 +169,26 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
             cancel()
             withContext(NonCancellable) { awaitStopped() }
             throw failure
+        }
+    }
+
+    /**
+     * Loads the certificate chain and private key of [UringConfig.tls] again, from the same files, as after a renewal.
+     * Returns once every ring makes its new handshakes with them. A connection that has made its handshake keeps the
+     * certificate it was made with. Throws a [UringException] with OpenSSL's reasons when they do not load, and the
+     * server goes on with the ones it had. Sessions from before do not resume, since the new context has ticket keys of
+     * its own: their clients make a full handshake once. A handler can call it.
+     */
+    suspend fun reloadCertificate() {
+        val tls = checkNotNull(config.tls) { "the server has no TLS" }
+        check(started.load()) { "the server was not started" }
+        reloading.withLock {
+            val next = TlsContext.create(tls)
+            try {
+                proactors.map { it.replaceTls(next.retain()) }.joinAll()
+            } finally {
+                next.release()
+            }
         }
     }
 

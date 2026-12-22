@@ -97,6 +97,10 @@ keys over X25519, P-256 or P-384 (and X25519MLKEM768 where OpenSSL has it), and 
 sessions with tickets. A peer that breaks the protocol throws `TlsException`, a
 `PeerGoneException`, which is not reported. A connection whose handshake has not ended after
 `TlsConfig.handshakeTimeout` (10 seconds) is closed without a word: the handler never starts.
+`Server.reloadCertificate()` loads the chain and key again from the same files, as after a renewal,
+and returns once every ring makes its new handshakes with them. Connections made before keep
+theirs, files that do not load leave the server with what it had, and sessions from before do not
+resume: the new context has ticket keys of its own.
 
 ## Running suspend handlers
 
@@ -169,9 +173,10 @@ and its refusal, the groups of key exchange, a megabyte both ways, records split
 close_notify, key updates, the alert that refuses a renegotiation while the handler waits for
 input, 100 handshakes at once, cleartext sent to the TLS port, the handshake timeout for a
 silent client and for a partial ClientHello, a handshake and a linger while all of the ring's
-timers are taken, a stop during a handshake, and what `start` says about a missing library,
-chain or matching key. HTTPS checks run the JDK's HTTP client over HTTP/2 and HTTP/1.1: many
-streams, large bodies, HEAD and a graceful stop.
+timers are taken, a certificate reloaded on two rings, also from a handler and from files that
+do not load, a stop during a handshake, and what `start` says about a missing library, chain or
+matching key. HTTPS checks run the JDK's HTTP client over HTTP/2 and HTTP/1.1: many streams,
+large bodies, HEAD and a graceful stop.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine

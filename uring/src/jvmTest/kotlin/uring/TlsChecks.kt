@@ -30,6 +30,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 
 private const val PORT = 18184
@@ -58,6 +59,7 @@ fun main() {
         notTls(certificate)
         handshakeTimeout(certificate)
         withoutTimers(certificate)
+        reload(dir, certificate)
         stopDuringHandshake(server)
     } finally {
         System.setErr(err)
@@ -286,6 +288,54 @@ private fun withoutTimers(certificate: TestCertificate) {
         timers.await().cancelAndJoin()
         check(server.stop(1.seconds))
     }
+}
+
+// A renewed certificate, loaded again from the same files: new handshakes are made with it, a connection made before
+// goes on, and files that do not load leave the server with what it had. A handler can reload too.
+private fun reload(dir: File, first: TestCertificate) {
+    val second = TestCertificate(dir, "renewed")
+    val chain = File(dir, "live-chain.pem")
+    val key = File(dir, "live-key.pem")
+    fun use(certificate: TestCertificate) {
+        File(certificate.chain).copyTo(chain, overwrite = true)
+        File(certificate.key).copyTo(key, overwrite = true)
+    }
+    use(first)
+    lateinit var server: Server
+    val reloaded = CompletableDeferred<Throwable?>()
+    server = runBlocking {
+        Server(UringConfig(port = PORT + 4, threads = 2, tls = TlsConfig(chain.path, key.path, PROTOCOLS))) { c ->
+            if (c.applicationProtocol == "http/1.1") reloaded.complete(runCatching { server.reloadCertificate() }.exceptionOrNull())
+            echo(c)
+        }.start()
+    }
+    fun SSLSocket.echoes() {
+        outputStream.write("ping".encodeToByteArray())
+        check(inputStream.readNBytes(4).decodeToString() == "ping")
+    }
+    first.connect(PORT + 4, PROTOCOLS).use { before ->
+        check(before.line() == "h2")
+        use(second)
+        runBlocking { server.reloadCertificate() }
+        // Two rings: each makes its handshakes with the new certificate, and ALPN still chooses.
+        repeat(4) { second.connect(PORT + 4, PROTOCOLS).use { check(it.line() == "h2") } }
+        check(runCatching { first.connect(PORT + 4).use { it.line() } }.exceptionOrNull() is SSLException)
+        before.echoes()
+        // A key that is not the certificate's.
+        File(first.key).copyTo(key, overwrite = true)
+        val failure = runCatching { runBlocking { server.reloadCertificate() } }.exceptionOrNull()
+        check(failure is UringException && "key values mismatch" in failure.message!!) { "$failure" }
+        second.connect(PORT + 4, PROTOCOLS).use {
+            check(it.line() == "h2")
+            it.echoes()
+        }
+        before.echoes()
+    }
+    use(first)
+    second.connect(PORT + 4, listOf("http/1.1")).use { check(it.line() == "http/1.1") }
+    check(runBlocking { withTimeout(5.seconds) { reloaded.await() } } == null)
+    repeat(4) { first.connect(PORT + 4, PROTOCOLS).use { check(it.line() == "h2") } }
+    check(runBlocking { server.stop(1.seconds) })
 }
 
 // A handshake that waits for the rest of the ClientHello does not hold up a stop.

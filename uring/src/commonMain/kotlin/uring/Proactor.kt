@@ -130,6 +130,28 @@ class Proactor internal constructor(
         }
     }
 
+    /**
+     * New handshakes use [next] from now on, whose reference the ring takes over. Completes once they do, or once the
+     * ring runs no more, which then releases it. Not an [OwnTask]: a stopped ring hands it on to [afterwards], since it
+     * has to end.
+     */
+    internal fun replaceTls(next: TlsContext): Job {
+        val replaced = Job()
+        val replace = Runnable {
+            val current = tls
+            if (onThread && current != null) {
+                tls = next
+                current.release()
+            } else next.release()
+            replaced.complete()
+        }
+        if (stopped.isCompleted || !post(replace)) {
+            next.release()
+            replaced.complete()
+        }
+        return replaced
+    }
+
     /** There is no thread, or no longer one: nobody has to wait for it. */
     internal fun neverRuns() {
         ready.complete()
