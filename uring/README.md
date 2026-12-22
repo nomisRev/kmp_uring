@@ -27,6 +27,7 @@ fat JAR sets the equivalent manifest attribute.
   one writer. Return to the proactor after doing blocking work on another dispatcher.
   Long-running CPU work on the proactor delays all connections and timers there.
   A ring holds 65536 timers (`delay`, `withTimeout`) at once; one more throws `IllegalStateException`.
+  Connections take none.
 * A received address expires at `release()`. A write reservation lasts until the
   next write operation. Commit at most the reserved length. Raw addresses are unsafe
   and cannot be checked after they escape.
@@ -48,7 +49,7 @@ fat JAR sets the equivalent manifest attribute.
   whole of it, and `stop` returns false when a handler still runs by then. Leave some time
   between the two for cancelled handlers to end in. It suspends; call it outside the server's own handlers.
 * A handler that returns after sending output shuts only our side of the connection. Input is
-  dropped until the peer closes, for at most two seconds, since closing at once can reset the
+  dropped until the peer closes, for about two seconds, since closing at once can reset the
   connection and cut off output the peer has not read (RFC 9112, 9.6). So does one that ends after
   a wait for input, as at a stop or a timeout, while the peer has not acknowledged all of its
   output. A stop waits for this within its grace period, and cancels it after that.
@@ -57,8 +58,9 @@ fat JAR sets the equivalent manifest attribute.
   from then on, as at the end of input, and `inputExpired` says why. Output still goes out. A
   send that makes no progress for `UringConfig.sendTimeout` (60 seconds), as to a peer that
   reads nothing, shuts the connection down, and its flush throws a `PeerGoneException`. One
-  timeout per ring checks both four times a second, so a deadline is a field to write, with no
-  timer of its own, and it passes up to a quarter of a second late.
+  timeout per ring checks these four times a second, and so the ends of handshakes and lingers:
+  a deadline is a field to write, with no timer of its own, and passes up to a quarter of a
+  second late.
 * During the grace period nothing is accepted and existing handlers finish. HTTP stops
   waiting for requests and closes idle keep-alive connections. The next response says
   `Connection: close` and no request is taken after it (RFC 9112, 9.6); one that arrived
@@ -166,9 +168,10 @@ as the client and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with 
 and its refusal, the groups of key exchange, a megabyte both ways, records split every 7 bytes,
 close_notify, key updates, the alert that refuses a renegotiation while the handler waits for
 input, 100 handshakes at once, cleartext sent to the TLS port, the handshake timeout for a
-silent client and for a partial ClientHello, a stop during a handshake, and what `start` says
-about a missing library, chain or matching key. HTTPS checks run the JDK's HTTP client over
-HTTP/2 and HTTP/1.1: many streams, large bodies, HEAD and a graceful stop.
+silent client and for a partial ClientHello, a handshake and a linger while all of the ring's
+timers are taken, a stop during a handshake, and what `start` says about a missing library,
+chain or matching key. HTTPS checks run the JDK's HTTP client over HTTP/2 and HTTP/1.1: many
+streams, large bodies, HEAD and a graceful stop.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine

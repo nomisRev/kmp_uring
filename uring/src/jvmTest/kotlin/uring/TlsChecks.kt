@@ -10,16 +10,27 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import kotlin.concurrent.thread
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.measureTime
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 
 private const val PORT = 18184
 private val PROTOCOLS = listOf("h2", "http/1.1")
@@ -46,6 +57,7 @@ fun main() {
         manyAtOnce(certificate)
         notTls(certificate)
         handshakeTimeout(certificate)
+        withoutTimers(certificate)
         stopDuringHandshake(server)
     } finally {
         System.setErr(err)
@@ -230,6 +242,50 @@ private fun handshakeTimeout(certificate: TestCertificate) {
         check(s.inputStream.readNBytes(4).decodeToString() == "late")
     }
     check(runBlocking { server.stop(1.seconds) })
+}
+
+// The deadlines of handshakes and lingers take no timer: with all of the ring's taken, a handshake runs and still has
+// its deadline, and a handler that ends after a wait still lingers and ends.
+private fun withoutTimers(certificate: TestCertificate) {
+    val filled = CountDownLatch(1)
+    val timers = CompletableDeferred<Job>()
+    val tls = TlsConfig(certificate.chain, certificate.key, handshakeTimeout = 300.milliseconds)
+    val server = runBlocking {
+        Server(UringConfig(port = PORT + 3, threads = 1, tls = tls)) { c ->
+            if (!timers.isCompleted) {
+                timers.complete(CoroutineScope(currentCoroutineContext()[ContinuationInterceptor]!!).launch {
+                    repeat(Proactor.MAX_TIMERS) {
+                        launch {
+                            try {
+                                delay(60_000)
+                            } catch (_: IllegalStateException) { // the table is full
+                            }
+                        }
+                    }
+                    yield() // behind the children, which take the timers first
+                    filled.countDown()
+                })
+            }
+            echo(c)
+        }.start()
+    }
+    certificate.connect(PORT + 3).use { check(it.line() == "null") }
+    check(filled.await(5, TimeUnit.SECONDS))
+    Socket("127.0.0.1", PORT + 3).use { s ->
+        s.soTimeout = 5000
+        var end = 0
+        val took = measureTime { end = s.getInputStream().read() }
+        check(end == -1 && took > 200.milliseconds && took < 2.seconds) { "a silent peer: $end after $took" }
+    }
+    certificate.connect(PORT + 3).use { s ->
+        check(s.line() == "null")
+        s.outputStream.write("bye".encodeToByteArray())
+        check(s.inputStream.read() == -1)
+    }
+    runBlocking {
+        timers.await().cancelAndJoin()
+        check(server.stop(1.seconds))
+    }
 }
 
 // A handshake that waits for the rest of the ClientHello does not hold up a stop.

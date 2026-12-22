@@ -520,10 +520,9 @@ class Proactor internal constructor(
      * and input is dropped until the peer closes too, or until [LINGER_MILLIS] have passed (RFC 9112, 9.6).
      */
     internal fun finished(c: TcpConnection, linger: Boolean) {
-        if (linger && shutdown != CANCELLING && (freeTimers.isNotEmpty() || timers.size < MAX_TIMERS)) {
+        if (linger && shutdown != CANCELLING) {
             c.lingering = true
-            c.timerGeneration = ++timerGeneration
-            c.timer = addTimer(LINGER_MILLIS, Timer(null, OwnTask { endLinger(c) }, null, c.timerGeneration))
+            c.endDeadline = deadline(LINGER_MILLIS)
             c.shutdownOutput()
             // Its receive was paused, or found no buffer. Input is dropped from here on, so it can take one again.
             if (!c.recvArmed) armRecv(c)
@@ -545,12 +544,18 @@ class Proactor internal constructor(
         checkingDeadlines = true
     }
 
-    // What has waited too long ends: input past its deadline, a send that made no progress for UringConfig.sendTimeout.
+    // What has waited too long ends: a linger, a handshake, input past its deadline, a send that made no progress for
+    // UringConfig.sendTimeout.
     private fun deadlinesChecked() {
         checkingDeadlines = false
         for (i in 0 until connections.size) {
             val c = connections[i] ?: continue
+            if (c.lingering) {
+                if (c.endDeadline <= now) endLinger(c)
+                continue
+            }
             if (c.done) continue
+            if (c.endDeadline <= now) c.handshakeExpired()
             if (c.inputDeadline <= now) c.expireInput()
             if (c.sending && c.sendDeadline <= now) {
                 c.sendDeadline = Long.MAX_VALUE
@@ -560,28 +565,15 @@ class Proactor internal constructor(
         if (active > 0) checkDeadlines()
     }
 
-    /** [c]'s handshake ends after [millis]; false when no timer is free. */
-    internal fun startHandshakeTimer(c: TcpConnection, millis: Long): Boolean {
-        if (freeTimers.isEmpty() && timers.size >= MAX_TIMERS) return false
-        c.timerGeneration = ++timerGeneration
-        c.timer = addTimer(millis, Timer(null, OwnTask { c.handshakeExpired() }, null, c.timerGeneration))
-        return true
-    }
-
-    internal fun cancelConnectionTimer(c: TcpConnection) = cancelTimer(c.timer, c.timerGeneration)
-
     private fun endLinger(c: TcpConnection) {
         if (!c.lingering) return
         c.lingering = false
-        cancelTimer(c.timer, c.timerGeneration)
+        c.endDeadline = Long.MAX_VALUE
         if (c.recvArmed) c.abort() else release(c)
     }
 
     private fun release(c: TcpConnection) {
-        if (c.lingering) {
-            c.lingering = false
-            cancelTimer(c.timer, c.timerGeneration)
-        }
+        c.lingering = false
         active--
         c.releaseBuffers()
         Linux.close(c.fd)

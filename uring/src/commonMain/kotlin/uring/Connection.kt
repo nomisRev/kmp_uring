@@ -42,14 +42,13 @@ class TcpConnection internal constructor(
 
     /** The handler has ended and our side is shut, but input is still read and dropped: see [Proactor.finished]. */
     internal var lingering = false
-    // Its timer: the deadline of its handshake, then its linger.
-    internal var timer = 0
-    internal var timerGeneration = 0
     private var handshaking = false
 
-    // On the ring's clock (Proactor.now): when input ends, and when the send under way must have completed.
+    // On the ring's clock (Proactor.now): when input ends, when the send under way must have completed, and when the
+    // connection ends whatever happens, its handshake or its linger.
     internal var inputDeadline = Long.MAX_VALUE
     internal var sendDeadline = Long.MAX_VALUE
+    internal var endDeadline = Long.MAX_VALUE
 
     /** The input deadline has passed: [receive] returns false, and does from now on. */
     var inputExpired: Boolean = false
@@ -559,14 +558,13 @@ class TcpConnection internal constructor(
     internal suspend fun serveTls(context: TlsContext, handler: suspend (TcpConnection) -> Unit) {
         val t = TlsSession(context, proactor)
         tls = t
-        // All timers taken: the ring is at capacity.
-        if (!proactor.startHandshakeTimer(this, context.handshakeMillis)) return
+        endDeadline = proactor.deadline(context.handshakeMillis)
         handshaking = true
         val ready = try {
             handshake(t)
         } finally {
             handshaking = false
-            proactor.cancelConnectionTimer(this)
+            endDeadline = Long.MAX_VALUE
         }
         if (!ready) return
         handler(this)
@@ -583,6 +581,7 @@ class TcpConnection internal constructor(
 
     /** The handshake has taken too long: the reads and sends it waits for end, and so does it. */
     internal fun handshakeExpired() {
+        endDeadline = Long.MAX_VALUE
         if (handshaking && !done) abort()
     }
 
