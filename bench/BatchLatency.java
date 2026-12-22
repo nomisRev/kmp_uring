@@ -6,7 +6,8 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 class BatchLatency {
     public static void main(String[] args) throws Exception {
         byte[] request = "GET /plaintext HTTP/1.1\r\nHost: local\r\n\r\n".repeat(16).getBytes(US_ASCII);
-        byte[] expected = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, World!".repeat(16).getBytes(US_ASCII);
+        String one = "HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, World!";
+        byte[] expected = one.repeat(16).getBytes(US_ASCII);
         byte[] response = new byte[expected.length];
         long[] times = new long[500000];
         try (var socket = new Socket("127.0.0.1", 8080)) {
@@ -21,7 +22,12 @@ class BatchLatency {
                 out.write(request);
                 int bytes = in.readNBytes(response, 0, expected.length);
                 long elapsed = System.nanoTime() - t;
-                if (bytes != expected.length || !Arrays.equals(response, expected)) throw new AssertionError();
+                if (bytes != expected.length) throw new AssertionError();
+                // The 25 bytes of each Date's value up to " GMT" vary.
+                for (int i = 0; i < expected.length; i++) {
+                    int at = i % one.length();
+                    if (response[i] != expected[i] && (at < 23 || at >= 48)) throw new AssertionError();
+                }
                 if (t >= from) times[n++] = elapsed;
             }
             Arrays.sort(times, 0, n);

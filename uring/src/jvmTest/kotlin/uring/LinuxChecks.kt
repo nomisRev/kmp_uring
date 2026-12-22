@@ -1,13 +1,17 @@
 package uring
 
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.PrintStream
 import java.net.ConnectException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -19,12 +23,15 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.measureTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -32,6 +39,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 
@@ -71,6 +79,8 @@ fun main() {
         NativeMemory.free(mem, 4096)
     }
     check(runCatching { UringConfig(recvBuffers = 3) }.isFailure)
+    check(runCatching { UringConfig(recvBuffers = 4, recvBuffersPerConnection = 5) }.isFailure)
+    check(ioFailure("recv", Linux.EHOSTUNREACH) is PeerGoneException && ioFailure("send", Linux.ENETUNREACH) is PeerGoneException)
     ServerSocket(0).use { occupied ->
         for (threads in 1..2) {
             val server = Server(UringConfig(port = occupied.localPort, threads = threads, recvBuffers = 2)) {}
@@ -352,7 +362,7 @@ fun main() {
         connect().use {
             check(entered.await(5, TimeUnit.SECONDS))
             if (fails) {
-                (dispatcher.get() as Proactor).post { error("broken") }
+                (dispatcher.get() as Proactor).post(Proactor.OwnTask { error("broken") })
                 check(runCatching { runBlocking { server.join() } }.exceptionOrNull()?.message == "broken")
                 check(runCatching { runBlocking { server.stop() } }.exceptionOrNull()?.message == "broken")
             } else runBlocking { check(server.stop()) }
@@ -388,6 +398,13 @@ fun main() {
     endlessGrace()
     startThatFails()
     startThatIsCancelled()
+    aConnectionThatDoesNotRead()
+    oneServerPerPort()
+    lastOutputAfterAWait()
+    largeOutputIsNotKept()
+    acceptsWithoutTimers()
+    applicationTaskFails()
+    stopsAnotherServer()
     println("Linux checks passed")
 }
 
@@ -506,7 +523,7 @@ private fun busyDetached(fails: Boolean) {
         val detached = jobs.await()
         delay(50)
         if (fails) {
-            proactor.get().post { error("broken") }
+            proactor.get().post(Proactor.OwnTask { error("broken") })
             check(runCatching { server.stop(1.seconds, 5.seconds) }.exceptionOrNull()?.message == "broken")
         } else check(server.stop(1.seconds, 5.seconds))
         check(withTimeoutOrNull(5000) { detached.forEach { it.join() } } != null)
@@ -536,7 +553,7 @@ private fun failsUnderNonCancellable() {
         server.connect().use {
             check(entered.await(5, TimeUnit.SECONDS))
             Thread.sleep(50)
-            proactor.get().post { error("broken") }
+            proactor.get().post(Proactor.OwnTask { error("broken") })
             check(runCatching { runBlocking { server.join() } }.exceptionOrNull()?.message == "broken")
             check(ended.await(5, TimeUnit.SECONDS)) { "write $write" }
         }
@@ -608,17 +625,264 @@ private fun startThatFails() {
     check(failed > 0) { "no start failed: run this with a low limit for open files" }
 }
 
+// A start cancelled while it waits for its rings leaves none running. One whose rings were ready before it first
+// suspended, as happens when its thread waits for a processor, has simply started.
 private fun startThatIsCancelled() = runBlocking {
+    var cancelled = 0
     repeat(50) {
         val server = Server(UringConfig(port = 0, threads = 4)) {}
         val start = launch(start = CoroutineStart.UNDISPATCHED) { server.start() }
         start.cancel()
         start.join()
-        check(start.isCancelled && server.hasStopped())
+        if (start.isCancelled) {
+            cancelled++
+            check(server.hasStopped())
+        }
         check(server.stop())
     }
+    check(cancelled > 0) { "every start ended before its cancel" }
 }
 
 private fun connectOnce(port: Int) = Socket("127.0.0.1", port).close()
 
 private fun Server.started() = runBlocking { start() }
+
+// A connection whose handler does not read holds only its share of the receive buffers, so the others are served. What
+// it was sent arrives whole and in order once it reads, across the pauses of its receive.
+private fun aConnectionThatDoesNotRead() {
+    val reading = CompletableDeferred<Unit>()
+    var first = true
+    val config = UringConfig(port = 0, ringEntries = 64, recvBuffers = 32, recvBufferSize = 128, recvBuffersPerConnection = 4)
+    val server = Server(config) { c ->
+        if (first) {
+            first = false
+            reading.await()
+            var expected = 0L
+            var inOrder = true
+            while (c.receive()) {
+                val at = c.chunkAddress
+                for (i in 0 until c.chunkLength) if (getByte(at + i) != (expected++).toByte()) inOrder = false
+                c.release()
+            }
+            val answer = if (inOrder) expected else -1L
+            c.write(ByteArray(8) { (answer shr (56 - 8 * it)).toByte() })
+            c.flush()
+        } else while (c.receive()) {
+            c.release()
+            c.write(byteArrayOf(7))
+            c.flush()
+        }
+    }.started()
+    val total = 1 shl 20
+    server.connect().use { hog ->
+        hog.tcpNoDelay = true
+        val sender = thread {
+            val random = java.util.Random(1)
+            var sent = 0
+            while (sent < total) {
+                val n = minOf(total - sent, 1 + random.nextInt(300))
+                hog.getOutputStream().write(ByteArray(n) { (sent + it).toByte() })
+                sent += n
+            }
+            hog.shutdownOutput()
+        }
+        Thread.sleep(200) // its chunks pile up
+        server.connect().use { other ->
+            repeat(3) {
+                other.getOutputStream().write(7)
+                check(other.getInputStream().read() == 7)
+            }
+        }
+        reading.complete(Unit)
+        check(DataInputStream(hog.getInputStream()).readLong() == total.toLong())
+        sender.join()
+    }
+    runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+}
+
+// Two servers that start at once on one port never both get it.
+private fun oneServerPerPort() {
+    var both = 0
+    var one = 0
+    repeat(30) {
+        val port = ServerSocket(0).use { it.localPort }
+        val gate = CyclicBarrier(2)
+        val servers = List(2) { Server(UringConfig(port = port, threads = 2, ringEntries = 4, recvBuffers = 2, recvBufferSize = 128)) {} }
+        val started = AtomicInteger()
+        servers.map { server ->
+            thread {
+                gate.await()
+                // The one that finds the port taken waits for it: let it give up.
+                if (runCatching { runBlocking { withTimeout(100) { server.start() } } }.isSuccess) started.incrementAndGet()
+            }
+        }.forEach { it.join() }
+        when (started.get()) {
+            2 -> both++
+            1 -> one++
+        }
+        runBlocking { for (server in servers) runCatching { server.stop(Duration.ZERO, 5.seconds) } }
+    }
+    check(both == 0 && one > 0) { "of 30, both started $both times and one $one" }
+}
+
+// A handler that ends after a wait for input, at a stop or a timeout, lingers while its output is not acknowledged: a
+// request behind it does not reset the connection and cut the output off. An idle connection holds up no stop.
+private fun lastOutputAfterAWait() {
+    val size = 1 shl 20
+    for (end in listOf("stop", "timeout")) {
+        val flushed = CountDownLatch(1)
+        val server = server { c ->
+            c.receive()
+            c.release()
+            c.reserve(size)
+            c.commit(size)
+            c.flush()
+            flushed.countDown()
+            if (end == "stop") c.receive(stopOnShutdown = true) else withTimeoutOrNull(100) { c.receive() }
+        }.started()
+        server.connect().use { socket ->
+            socket.getOutputStream().write(1)
+            check(flushed.await(5, TimeUnit.SECONDS))
+            val stopped = AtomicReference<Boolean>()
+            val stop = if (end == "stop") thread { stopped.set(runBlocking { server.stop(5.seconds) }) } else null
+            Thread.sleep(200)
+            socket.getOutputStream().write(ByteArray(100)) // the next request, before the response is read
+            Thread.sleep(50)
+            val got = runCatching { socket.getInputStream().readAllBytes().size }
+            check(got.getOrNull() == size) { "$end: $got" }
+            socket.close()
+            stop?.join()
+            check(stop == null || stopped.get() == true) { end }
+        }
+        runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+    }
+    val server = server { c ->
+        c.receive()
+        c.release()
+        c.write(byteArrayOf(42))
+        c.flush()
+        c.receive(stopOnShutdown = true)
+    }.started()
+    server.connect().use { socket ->
+        socket.getOutputStream().write(1)
+        check(socket.getInputStream().read() == 42)
+        Thread.sleep(50) // acknowledged
+        val took = measureTime { runBlocking { check(server.stop(5.seconds)) } }
+        check(took < 1.seconds) { "an idle connection held up the stop for $took" }
+        check(socket.getInputStream().read() == -1)
+    }
+}
+
+// A write buffer that grew for large output is given back after the flush: a kept connection does not hold it.
+private fun largeOutputIsNotKept() {
+    val size = 64 shl 20
+    val flushed = CountDownLatch(4)
+    val server = server { c ->
+        c.reserve(size)
+        c.commit(size)
+        c.flush()
+        flushed.countDown()
+        c.receive()
+    }.started()
+    val before = residentMiB()
+    val sockets = List(4) { server.connect() }
+    try {
+        sockets.map { socket ->
+            thread {
+                val buffer = ByteArray(65536)
+                var left = size
+                while (left > 0) left -= socket.getInputStream().read(buffer).also { check(it > 0) }
+            }
+        }.forEach { it.join() }
+        check(flushed.await(5, TimeUnit.SECONDS))
+        val grown = residentMiB() - before
+        check(grown < 128) { "4 kept connections that sent 64 MiB each hold $grown MiB" }
+    } finally {
+        sockets.forEach { it.close() }
+    }
+    runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+}
+
+private fun residentMiB() = File("/proc/self/status").readLines().first { it.startsWith("VmRSS:") }.filter { it.isDigit() }.toLong() / 1024
+
+// An accept that fails, here for want of descriptors, is tried again, also while all timers of the ring are taken.
+private fun acceptsWithoutTimers() {
+    val filled = CountDownLatch(1)
+    val timers = CompletableDeferred<Job>()
+    val server = Server(UringConfig(port = 0, ringEntries = 4096, recvBuffers = 2, recvBufferSize = 128)) { c ->
+        if (!timers.isCompleted) {
+            val on = currentCoroutineContext()[ContinuationInterceptor]!!
+            timers.complete(CoroutineScope(on).launch {
+                repeat(Proactor.MAX_TIMERS) {
+                    launch {
+                        try {
+                            delay(60_000)
+                        } catch (_: IllegalStateException) { // the table is full
+                        }
+                    }
+                }
+                yield() // behind the children, which take the timers first
+                filled.countDown()
+            })
+        }
+        c.write(byteArrayOf(42))
+        c.flush()
+    }.started()
+    server.connect().use { check(it.getInputStream().read() == 42) }
+    check(filled.await(5, TimeUnit.SECONDS))
+    val spare = Socket().apply { soTimeout = 5000; receiveBufferSize = 65536 } // its descriptor, before they run out
+    val held = ArrayList<FileInputStream>()
+    try {
+        try {
+            while (true) held += FileInputStream("/dev/null")
+        } catch (_: IOException) {
+        }
+        spare.connect(InetSocketAddress("127.0.0.1", server.port), 5000)
+        Thread.sleep(100) // the accept fails
+    } finally {
+        held.forEach { it.close() }
+    }
+    spare.use { check(it.getInputStream().read() == 42) }
+    runBlocking {
+        timers.await().cancelAndJoin()
+        check(server.stop(1.seconds, 5.seconds))
+    }
+}
+
+// A task of the application that throws is reported, and the ring serves on.
+private fun applicationTaskFails() {
+    val stderr = System.err
+    val printed = ByteArrayOutputStream()
+    System.setErr(PrintStream(printed, true))
+    try {
+        val server = server { c ->
+            val on = currentCoroutineContext()[ContinuationInterceptor] as CoroutineDispatcher
+            on.asExecutor().execute { error("a task of the application") }
+            c.write(byteArrayOf(42))
+            c.flush()
+        }.started()
+        repeat(2) { server.connect().use { check(it.getInputStream().read() == 42) } }
+        runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+    } finally {
+        System.setErr(stderr)
+    }
+    check("a task of the application" in printed.toString()) { printed.toString() }
+}
+
+// A handler can stop another server, though not its own.
+private fun stopsAnotherServer() {
+    val other = server {}.started()
+    val self = AtomicReference<Server>()
+    val server = server { c ->
+        val own = runCatching { self.get().stop() }.exceptionOrNull()
+        val stopped = other.stop(1.seconds, 5.seconds)
+        c.write(byteArrayOf(if (own is IllegalStateException && stopped) 1 else 0))
+        c.flush()
+    }.started()
+    self.set(server)
+    server.connect().use { check(it.getInputStream().read() == 1) }
+    runBlocking {
+        check(server.stop(1.seconds, 5.seconds))
+        other.join()
+    }
+}

@@ -1,0 +1,8 @@
+# uring-http as an origin of the HTTP Garden: GardenEcho, which scripts/garden.sh starts on the Garden's network. The
+# JVM gets more time than the Garden's own origins (0.05 s) before a read counts as the end of the answers.
+uring_bench:
+  x-props:
+    role: origin
+    address: uring_bench
+    port: 8080
+    timeout: 0.3

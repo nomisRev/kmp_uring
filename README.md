@@ -59,21 +59,53 @@ A KMP module (JVM, linuxX64, linuxArm64) using raw io_uring without liburing.
 - `Connection.kt` and `ConnectionCoroutine.kt` manage receive buffers, partial sends and one coroutine per
   connection. HTTP handlers share its Job across sequential requests.
 
-`uring-http` parses HTTP/1.1 request heads (RFC 9112) where the kernel wrote them: a head is copied only when it
-spans two receives. Responses go straight into the connection's native write buffer; Content-Length is written as
-digits, with no String in between. `scripts/edge.sh` checks split heads, refused heads (bare LF, obs-fold, a space in
-a field name, HTTP/2.0, a head over 8 KiB), `Connection: close` and HTTP/1.0.
+`uring-http` parses HTTP/1.1 request heads (RFC 9112) where the kernel wrote them: a head is copied only when it spans
+two receives. Responses go straight into the connection's native write buffer; Content-Length is written as digits, with
+no String in between. Every response has a Date (RFC 9110, 6.6.1), formatted once a second for all rings; of the other
+servers here, Netty's and Kronos's send none. An HTTP/1.1 request needs one valid Host (RFC 9112, 3.2) and a target of
+one of its four forms, a later HTTP/1.x is served as HTTP/1.1, and empty lines before a request line are ignored.
+`scripts/edge.sh` checks split heads, refused heads (bare LF, obs-fold, a space in a field name, no Host or two,
+HTTP/2.0, a head over 8 KiB), `Connection: close`, HTTP/1.0 and 1.2, and empty lines first.
+
+`scripts/garden.sh` runs [HTTP Garden](https://github.com/narfindustries/http-garden), which sends the same bytes to
+several servers and compares what each one parsed: here uring-http, Go's net/http, hyper and nginx, with payloads aimed
+at the parser, the Garden's trophies and its mutations. The four rules above came from it. What is left are refusals
+the RFC allows (bare LF, obs-fold) or requires (a Host that is missing, repeated or invalid), and what one of the others
+does alone. [REDbot](https://redbot.org) finds nothing on the app's responses but the caching they leave to clients.
+
+The same port serves HTTP/2 over cleartext to clients that start with its preface (prior knowledge, RFC 9113). Each
+stream's handler runs in its own coroutine on the connection's ring, and a writer coroutine sends what they write
+within the flow-control windows. HPACK (RFC 7541) decodes into native memory; responses are encoded without the
+dynamic table or Huffman coding. A connection takes up to 100 streams, and the handlers of reset streams count until
+they end. `Server.stop()` sends GOAWAY and lets the streams already started finish. `scripts/h2spec.sh` runs
+[h2spec](https://github.com/summerwind/h2spec) 2.6.0 against a server: 145 of its 146 tests pass, and in strict mode
+146 of 147. The one failure sends an HTTP/1.1-like line instead of the preface and expects an HTTP/2 GOAWAY; this
+port answers it as HTTP/1.1, with 400. No Upgrade from HTTP/1.1, push or priorities.
+
+With `TLS_CERT` and `TLS_KEY`, PEM files, the app serves HTTPS on a second port, `TLS_PORT` (8443): HTTP/2 or HTTP/1.1
+as ALPN agrees, with the same handler. TLS is the system's OpenSSL 3 (`libssl.so.3`), loaded when a server with
+`UringConfig.tls` starts: through FFM on the JVM, dlopen on Native, so neither build links it. Records are encrypted and
+decrypted in memory, between the ring's buffers and the handler's, and the server takes TLS 1.3 and 1.2 with ECDHE and
+AEAD ciphers only, session tickets, and no renegotiation. Keys are exchanged over X25519, P-256 or P-384, and the
+post-quantum X25519MLKEM768 with OpenSSL 3.5: a client cannot pick ffdhe8192, which costs the server 170 times as much
+as X25519. Use an ECDSA P-256 certificate: a full handshake signs once, and `openssl speed` in the image signs 30 times
+as fast with P-256 as with RSA-2048. h2spec passes all 146 tests over TLS (`scripts/h2spec.sh` runs both), and
+`scripts/edge.sh` checks ALPN, resumption, the refused versions, ciphers, groups and renegotiation, and load over HTTPS.
+[testssl.sh](https://testssl.sh) 3.2 finds no vulnerability, and only the self-signed certificate of the run caps its
+grade. Not done: kernel TLS (Docker Desktop's kernel is built without it), client certificates, SNI with several
+certificates, OCSP stapling, and reloading a renewed certificate without a restart. A handshake that has not ended after
+`TlsConfig.handshakeTimeout` (10 seconds) closes the connection.
 
 `Server.stop()` drains the active HTTP handlers, cancels the ones left after its grace period, and waits for their
 cleanup. `Server.join()` only waits. Call both outside the proactors. See the
 [core lifecycle and performance notes](uring/README.md) for TCP handlers and cancelled sends.
-Request bodies (refused with 400), chunked responses, TLS and a client remain unimplemented.
+Request bodies (refused with 400, on HTTP/2 too), chunked responses and a client remain unimplemented.
 
 ## Running
 
 Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does), JDK 25 for the build, and an arm64
-Docker engine. On x86-64 change `linuxArm64` to `linuxX64` in `scripts/servers.sh` and use
-`linkReleaseExecutableLinuxX64` for both Native builds below.
+Docker engine. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds below: `scripts/servers.sh` runs
+the binaries of the machine's architecture.
 
 ```sh
 scripts/fetch-kron.sh

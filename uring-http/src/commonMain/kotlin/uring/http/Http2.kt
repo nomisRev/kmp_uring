@@ -1,0 +1,986 @@
+package uring.http
+
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.handleCoroutineException
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import uring.NativeMemory
+import uring.TcpConnection
+import uring.copyMemory
+import uring.copyToNative
+import uring.getByte
+import uring.putByte
+
+// HTTP/2 (RFC 9113) in cleartext, for a client that knows the server speaks it and starts with the preface (3.3).
+
+private val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".encodeToByteArray()
+
+@PublishedApi internal val PREFACE_LENGTH = PREFACE.size
+
+/**
+ * How many of the [length] bytes at [address] go on with the preface after the [matched] bytes of it that came before
+ * them: as many as it has left, or all of them. -1 when they differ, and this is not HTTP/2.
+ */
+@PublishedApi
+internal fun prefaceMatched(address: Long, length: Int, matched: Int): Int {
+    val n = minOf(length, PREFACE.size - matched)
+    for (i in 0 until n) if (getByte(address + i) != PREFACE[matched + i]) return -1
+    return n
+}
+
+/** Copies the first [length] bytes of the preface to [address]: those an HTTP/1.1 request turned out to start with. */
+@PublishedApi
+internal fun copyPreface(address: Long, length: Int) = copyToNative(PREFACE, 0, address, length)
+
+/** Serves HTTP/2 on this connection until it ends. Its first [preface] bytes, the start of the preface, are read. */
+@PublishedApi
+internal suspend fun TcpConnection.serveHttp2(preface: Int, handler: suspend (HttpRequest, HttpResponse) -> Unit) {
+    Http2Connection(this, handler, currentCoroutineContext(), preface).serve()
+}
+
+// Frame types (6), flags, settings (6.5.2) and error codes (7).
+private const val DATA = 0
+private const val HEADERS = 1
+private const val PRIORITY = 2
+private const val RST_STREAM = 3
+private const val SETTINGS = 4
+private const val PUSH_PROMISE = 5
+private const val PING = 6
+private const val GOAWAY = 7
+private const val WINDOW_UPDATE = 8
+private const val CONTINUATION = 9
+
+private const val END_STREAM = 0x1
+private const val ACK = 0x1
+private const val END_HEADERS = 0x4
+private const val PADDED = 0x8
+private const val PRIORITY_FLAG = 0x20
+
+private const val ENABLE_PUSH = 0x2
+private const val MAX_CONCURRENT_STREAMS = 0x3
+private const val INITIAL_WINDOW_SIZE = 0x4
+private const val MAX_FRAME_SIZE = 0x5
+
+private const val NO_ERROR = 0x0
+private const val PROTOCOL_ERROR = 0x1
+private const val INTERNAL_ERROR = 0x2
+private const val FLOW_CONTROL_ERROR = 0x3
+private const val STREAM_CLOSED = 0x5
+private const val FRAME_SIZE_ERROR = 0x6
+private const val REFUSED_STREAM = 0x7
+private const val CANCEL = 0x8
+private const val COMPRESSION_ERROR = 0x9
+private const val ENHANCE_YOUR_CALM = 0xb
+
+private const val FRAME_HEADER = 9
+private const val MAX_FRAME = 16384 // SETTINGS_MAX_FRAME_SIZE, left at its default
+private const val DEFAULT_WINDOW = 65535L
+private const val MAX_WINDOW = 0x7FFFFFFFL
+private const val MAX_STREAMS = 100
+private const val MAX_BLOCK = 64 * 1024 // a header block, compressed, across its CONTINUATION frames
+private const val MAX_BACKLOG = 1 shl 20 // output that waits for the peer before input is read again
+
+private val METHOD = ":method".encodeToByteArray()
+private val SCHEME = ":scheme".encodeToByteArray()
+private val PATH = ":path".encodeToByteArray()
+private val AUTHORITY = ":authority".encodeToByteArray()
+private val HOST = "host".encodeToByteArray()
+private val CONTENT_LENGTH = "content-length".encodeToByteArray()
+private val TE = "te".encodeToByteArray()
+private val TRAILERS = "trailers".encodeToByteArray()
+private val CONNECT = "CONNECT".encodeToByteArray()
+private val HEAD = "HEAD".encodeToByteArray()
+
+// Fields that HTTP/2 leaves to the connection itself (8.2.2).
+private val CONNECTION_SPECIFIC = listOf("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
+    .map { it.encodeToByteArray() }
+
+// How a request head turned out: served, malformed (8.1.1), or larger than the server takes.
+private const val WELL_FORMED = 0
+private const val MALFORMED = 1
+private const val TOO_LARGE = 2
+
+/** One request and its response. A connection keeps those it is done with for its next streams. */
+internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection) {
+    var id = 0
+    val fields = HeaderList()
+    val request = HttpRequest()
+    val response = HttpResponse(connection).also { it.stream = this }
+
+    /** The client has ended its side (END_STREAM). */
+    var remoteClosed = false
+
+    /** The stream left the connection: answered, or reset by either side. */
+    var closed = false
+
+    /** Its handler still runs, so it does not serve another stream yet. */
+    var running = false
+    var job: Job? = null
+
+    var head = false
+    var contentLength = -1L
+    var received = 0L
+    var sendWindow = 0L
+
+    // A body the windows did not let out yet, from [pendingOffset]. It is copied once it has to wait.
+    var pending: ByteArray? = null
+    var pendingOffset = 0
+    var pendingCopied = false
+    var blocked = false
+
+    fun open(id: Int, window: Long) {
+        this.id = id
+        remoteClosed = false
+        closed = false
+        job = null
+        head = false
+        contentLength = -1
+        received = 0
+        sendWindow = window
+        pending = null
+        pendingCopied = false
+        blocked = false
+        response.written = false
+    }
+}
+
+/**
+ * One HTTP/2 connection. Its coroutine reads and handles frames. Each request runs its handler in a coroutine of its
+ * own, started in place: a handler that does not suspend answers while its request is read, one that does lets the
+ * others go on. Responses are written where the connection's output lies, and a writer coroutine sends them. While it
+ * does, what is written waits in a side buffer, since the connection's buffer cannot change under a send.
+ *
+ * Like HTTP/1.1 here, a request with a body is refused with 400: the handler reads none. The body is still taken and
+ * dropped, and what it takes of the flow-control windows is given back at once. When the server stops, a GOAWAY says
+ * which streams are still served, and the connection ends after them (6.8).
+ */
+@OptIn(InternalCoroutinesApi::class)
+internal class Http2Connection(
+    private val connection: TcpConnection,
+    private val handler: suspend (HttpRequest, HttpResponse) -> Unit,
+    private val context: CoroutineContext,
+    private var prefaceRead: Int,
+) {
+    private val children = SupervisorJob(context.job)
+    private val scope = CoroutineScope(context + children)
+    private val decoder = HpackDecoder()
+
+    // The fields of header blocks that serve no request: trailers, and refused or ignored streams.
+    private val discarded = HeaderList()
+
+    // What the client's settings allow (6.5.2), and the connection's window for what the server sends (6.9).
+    private var initialWindow = DEFAULT_WINDOW
+    private var maxFrame = MAX_FRAME
+    private var sendWindow = DEFAULT_WINDOW
+
+    private var settingsSeen = false
+    private var lastStream = 0
+    private var goAwayStream = -1
+    private var ended = false
+    private var reading = false
+
+    private val streams = ArrayList<Http2Stream>()
+
+    // Handlers of closed streams that have not ended yet. They count towards the limit of streams, so that resets do
+    // not pile up handlers (CVE-2023-44487).
+    private var closedRunning = 0
+    private val idle = ArrayList<Http2Stream>()
+    private val blocked = ArrayList<Http2Stream>()
+
+    // Streams closed lately, negative when the server reset them: frames for them that are still on their way are
+    // not errors (5.1).
+    private val closedIds = IntArray(32)
+    private var closedNext = 0
+
+    // A header block that CONTINUATION frames add to (6.10).
+    private var blockStream = 0
+    private var blockEndStream = false
+    private var blockSelfDependent = false
+    private var block = 0L
+    private var blockLength = 0
+    private var blockCapacity = 0
+
+    // A frame split across chunks, put together.
+    private var carry = 0L
+    private var carryLength = 0
+
+    // Output written while the writer sends the connection's buffer.
+    private var flushing = false
+    private var side = 0L
+    private var sideLength = 0
+    private var sideCapacity = 0
+    private var writerIdle: CancellableContinuation<Unit>? = null
+    private var readerWaits: CancellableContinuation<Unit>? = null
+    private var outputDone = false
+    private var head = ByteArray(64)
+
+    suspend fun serve() {
+        val writer = scope.launch(start = CoroutineStart.UNDISPATCHED) { write() }
+        var completed = false
+        try {
+            settings()
+            read()
+            completed = true
+        } finally {
+            ended = true
+            while (streams.isNotEmpty()) streams.last().let { it.job?.cancel(); close(it, reset = false) }
+            try {
+                if (completed) {
+                    outputDone = true
+                    wake()
+                    writer.join()
+                }
+            } finally {
+                children.cancel()
+                withContext(NonCancellable) { children.join() }
+                free()
+            }
+        }
+    }
+
+    // --- Reading ----------------------------------------------------------------------------------------------
+
+    private suspend fun read() {
+        while (true) {
+            if (!connection.receive(stopOnShutdown = goAwayStream < 0)) {
+                if (goAwayStream >= 0 || !connection.isClosing) return
+                goAway(NO_ERROR)
+                if (streams.isEmpty()) return
+                continue
+            }
+            reading = true
+            frames(connection.chunkAddress, connection.chunkLength)
+            reading = false
+            connection.release()
+            if (ended || goAwayStream >= 0 && streams.isEmpty()) return
+            if (connection.pendingOutput + sideLength > MAX_BACKLOG) {
+                wake()
+                suspendCancellableCoroutine { readerWaits = it }
+            }
+        }
+    }
+
+    private fun frames(address: Long, length: Int) {
+        var at = 0
+        while (prefaceRead < PREFACE.size && at < length) {
+            if (getByte(address + at) != PREFACE[prefaceRead]) return connectionError(PROTOCOL_ERROR)
+            prefaceRead++
+            at++
+        }
+        while (at < length && !ended) {
+            val left = length - at
+            if (carryLength == 0 && left >= FRAME_HEADER) {
+                val payload = length24(address + at)
+                if (payload > MAX_FRAME) return connectionError(FRAME_SIZE_ERROR)
+                if (left >= FRAME_HEADER + payload) {
+                    frame(address + at, payload)
+                    at += FRAME_HEADER + payload
+                    continue
+                }
+            }
+            at += assemble(address + at, left)
+        }
+    }
+
+    // Adds bytes from [from] to the frame in the carry, and handles the frame once it is whole: how many it took.
+    private fun assemble(from: Long, available: Int): Int {
+        if (carry == 0L) carry = NativeMemory.allocate((FRAME_HEADER + MAX_FRAME).toLong())
+        var taken = 0
+        if (carryLength < FRAME_HEADER) {
+            taken = minOf(FRAME_HEADER - carryLength, available)
+            copyMemory(from, carry + carryLength, taken)
+            carryLength += taken
+            if (carryLength < FRAME_HEADER) return taken
+            if (length24(carry) > MAX_FRAME) {
+                connectionError(FRAME_SIZE_ERROR)
+                return available
+            }
+        }
+        val whole = FRAME_HEADER + length24(carry)
+        val n = minOf(whole - carryLength, available - taken)
+        copyMemory(from + taken, carry + carryLength, n)
+        carryLength += n
+        if (carryLength == whole) {
+            carryLength = 0
+            frame(carry, whole - FRAME_HEADER)
+        }
+        return taken + n
+    }
+
+    private fun frame(at: Long, length: Int) {
+        val type = u8(at + 3)
+        val flags = u8(at + 4)
+        val id = int31(at + 5)
+        val payload = at + FRAME_HEADER
+        // The preface ends with a SETTINGS frame (3.4).
+        if (!settingsSeen) {
+            if (type != SETTINGS || flags and ACK != 0) return connectionError(PROTOCOL_ERROR)
+            settingsSeen = true
+        }
+        // A header block is one unit: nothing else comes between its frames (4.3).
+        if (blockStream != 0 && (type != CONTINUATION || id != blockStream)) return connectionError(PROTOCOL_ERROR)
+        when (type) {
+            DATA -> data(flags, id, payload, length)
+            HEADERS -> headers(flags, id, payload, length)
+            PRIORITY -> priority(id, payload, length)
+            RST_STREAM -> rstStream(id, payload, length)
+            SETTINGS -> settings(flags, id, payload, length)
+            PUSH_PROMISE -> connectionError(PROTOCOL_ERROR)
+            PING -> ping(flags, id, payload, length)
+            GOAWAY -> if (id != 0) connectionError(PROTOCOL_ERROR) else if (length < 8) connectionError(FRAME_SIZE_ERROR)
+                else if (goAwayStream < 0) goAway(NO_ERROR)
+            WINDOW_UPDATE -> windowUpdate(id, payload, length)
+            CONTINUATION -> continuation(flags, id, payload, length)
+            // Unknown types are ignored (5.5).
+        }
+    }
+
+    // 6.1
+    private fun data(flags: Int, id: Int, payload: Long, length: Int) {
+        if (id == 0) return connectionError(PROTOCOL_ERROR)
+        var size = length
+        if (flags and PADDED != 0) {
+            if (length == 0) return connectionError(FRAME_SIZE_ERROR)
+            val pad = u8(payload)
+            if (pad >= length) return connectionError(PROTOCOL_ERROR)
+            size = length - 1 - pad
+        }
+        val s = find(id)
+        if (s == null && id > lastStream) return connectionError(PROTOCOL_ERROR)
+        // Padding counts too. The connection's window covers frames of closed streams as well.
+        if (length > 0) windowUpdate(0, length)
+        if (s == null) {
+            if (closedState(id) != RESET) streamError(id, STREAM_CLOSED)
+            return
+        }
+        if (s.remoteClosed) return streamError(id, STREAM_CLOSED)
+        s.received += size
+        if (size > 0) s.request.hasBody = true
+        if (s.contentLength >= 0 && s.received > s.contentLength) return streamError(id, PROTOCOL_ERROR)
+        if (flags and END_STREAM != 0) remoteEnd(s)
+        else if (length > 0) windowUpdate(id, length)
+    }
+
+    // 6.2
+    private fun headers(flags: Int, id: Int, payload: Long, length: Int) {
+        if (id == 0) return connectionError(PROTOCOL_ERROR)
+        var at = payload
+        var size = length
+        var pad = 0
+        if (flags and PADDED != 0) {
+            if (size == 0) return connectionError(FRAME_SIZE_ERROR)
+            pad = u8(at)
+            at++
+            size--
+        }
+        blockSelfDependent = false
+        if (flags and PRIORITY_FLAG != 0) {
+            if (size < 5) return connectionError(FRAME_SIZE_ERROR)
+            blockSelfDependent = int31(at) == id
+            at += 5
+            size -= 5
+        }
+        if (pad > size) return connectionError(PROTOCOL_ERROR)
+        blockEndStream = flags and END_STREAM != 0
+        if (flags and END_HEADERS != 0) return headerBlock(id, at, size - pad)
+        blockStream = id
+        blockLength = 0
+        appendBlock(at, size - pad)
+    }
+
+    // 6.10
+    private fun continuation(flags: Int, id: Int, payload: Long, length: Int) {
+        if (blockStream == 0 || id != blockStream) return connectionError(PROTOCOL_ERROR)
+        appendBlock(payload, length)
+        if (ended || flags and END_HEADERS == 0) return
+        blockStream = 0
+        headerBlock(id, block, blockLength)
+    }
+
+    private fun appendBlock(from: Long, length: Int) {
+        if (blockLength + length > MAX_BLOCK) return connectionError(ENHANCE_YOUR_CALM)
+        if (blockLength + length > blockCapacity) {
+            val capacity = minOf(MAX_BLOCK, maxOf(2 * blockCapacity, blockLength + length, 4096))
+            val bigger = NativeMemory.allocate(capacity.toLong())
+            if (block != 0L) {
+                copyMemory(block, bigger, blockLength)
+                NativeMemory.free(block, blockCapacity.toLong())
+            }
+            block = bigger
+            blockCapacity = capacity
+        }
+        copyMemory(from, block + blockLength, length)
+        blockLength += length
+    }
+
+    // Every block is decoded, even one whose stream is refused, since each can change the decoder's table (4.3).
+    private fun headerBlock(id: Int, at: Long, length: Int) {
+        val endStream = blockEndStream
+        val open = find(id)
+        if (open != null) {
+            // Trailers (8.1): they end the stream and hold no pseudo-header field.
+            if (!decoder.decode(at, length, discarded)) return connectionError(COMPRESSION_ERROR)
+            return when {
+                open.remoteClosed -> streamError(id, STREAM_CLOSED)
+                !endStream || blockSelfDependent || !trailersValid() -> streamError(id, PROTOCOL_ERROR)
+                else -> remoteEnd(open)
+            }
+        }
+        // A client's streams are odd, and each is above the last (5.1.1).
+        if (id and 1 == 0) return connectionError(PROTOCOL_ERROR)
+        if (id <= lastStream) return connectionError(if (closedState(id) == UNKNOWN) PROTOCOL_ERROR else STREAM_CLOSED)
+        lastStream = id
+        if (goAwayStream >= 0 || streams.size + closedRunning >= MAX_STREAMS) {
+            if (!decoder.decode(at, length, discarded)) return connectionError(COMPRESSION_ERROR)
+            // After a GOAWAY, a new stream is ignored (6.8); above the limit, refused (5.1.2).
+            if (goAwayStream >= 0) remember(id, reset = true) else streamError(id, REFUSED_STREAM)
+            return
+        }
+        val s = if (idle.isEmpty()) Http2Stream(this, connection) else idle.removeAt(idle.size - 1)
+        s.open(id, initialWindow)
+        streams.add(s)
+        if (!decoder.decode(at, length, s.fields)) return connectionError(COMPRESSION_ERROR)
+        if (blockSelfDependent) return streamError(id, PROTOCOL_ERROR)
+        s.remoteClosed = endStream
+        when (requestOf(s)) {
+            MALFORMED -> streamError(id, PROTOCOL_ERROR)
+            TOO_LARGE -> respond(s, 431, null, EMPTY)
+            else -> if (endStream) remoteEnd(s)
+        }
+    }
+
+    // 5.3.1: priorities themselves are not used.
+    private fun priority(id: Int, payload: Long, length: Int) {
+        if (id == 0) return connectionError(PROTOCOL_ERROR)
+        if (length != 5) return streamError(id, FRAME_SIZE_ERROR)
+        if (int31(payload) == id) streamError(id, PROTOCOL_ERROR)
+    }
+
+    // 6.4
+    private fun rstStream(id: Int, payload: Long, length: Int) {
+        if (id == 0) return connectionError(PROTOCOL_ERROR)
+        if (length != 4) return connectionError(FRAME_SIZE_ERROR)
+        val s = find(id)
+        if (s == null) {
+            if (id > lastStream) connectionError(PROTOCOL_ERROR)
+            return
+        }
+        s.job?.cancel()
+        close(s, reset = false)
+    }
+
+    // 6.5
+    private fun settings(flags: Int, id: Int, payload: Long, length: Int) {
+        if (id != 0) return connectionError(PROTOCOL_ERROR)
+        if (flags and ACK != 0) {
+            if (length != 0) connectionError(FRAME_SIZE_ERROR)
+            return
+        }
+        if (length % 6 != 0) return connectionError(FRAME_SIZE_ERROR)
+        for (i in 0 until length / 6) {
+            val at = payload + 6 * i
+            val value = u32(at + 2)
+            when (u16(at)) {
+                ENABLE_PUSH -> if (value > 1) return connectionError(PROTOCOL_ERROR)
+                INITIAL_WINDOW_SIZE -> {
+                    if (value > MAX_WINDOW) return connectionError(FLOW_CONTROL_ERROR)
+                    // A change applies to every stream's window, which can go below zero (6.9.2).
+                    val delta = value - initialWindow
+                    initialWindow = value
+                    for (s in streams) {
+                        s.sendWindow += delta
+                        if (s.sendWindow > MAX_WINDOW) return connectionError(FLOW_CONTROL_ERROR)
+                    }
+                }
+                MAX_FRAME_SIZE -> {
+                    if (value !in MAX_FRAME..0xFFFFFF) return connectionError(PROTOCOL_ERROR)
+                    maxFrame = value.toInt()
+                }
+            }
+        }
+        val out = reserve(FRAME_HEADER)
+        frameHeader(out, 0, SETTINGS, ACK, 0)
+        commit(FRAME_HEADER)
+        resume()
+    }
+
+    // 6.7
+    private fun ping(flags: Int, id: Int, payload: Long, length: Int) {
+        if (id != 0) return connectionError(PROTOCOL_ERROR)
+        if (length != 8) return connectionError(FRAME_SIZE_ERROR)
+        if (flags and ACK != 0) return
+        val out = reserve(FRAME_HEADER + 8)
+        frameHeader(out, 8, PING, ACK, 0)
+        copyMemory(payload, out + FRAME_HEADER, 8)
+        commit(FRAME_HEADER + 8)
+    }
+
+    // 6.9
+    private fun windowUpdate(id: Int, payload: Long, length: Int) {
+        if (length != 4) return connectionError(FRAME_SIZE_ERROR)
+        val increment = int31(payload)
+        if (id == 0) {
+            if (increment == 0) return connectionError(PROTOCOL_ERROR)
+            sendWindow += increment
+            if (sendWindow > MAX_WINDOW) return connectionError(FLOW_CONTROL_ERROR)
+            return resume()
+        }
+        val s = find(id)
+        if (s == null) {
+            if (id > lastStream) connectionError(PROTOCOL_ERROR)
+            return
+        }
+        if (increment == 0) return streamError(id, PROTOCOL_ERROR)
+        s.sendWindow += increment
+        if (s.sendWindow > MAX_WINDOW) return streamError(id, FLOW_CONTROL_ERROR)
+        if (s.blocked && sendWindow > 0) {
+            blocked.remove(s)
+            s.blocked = false
+            send(s)
+        }
+    }
+
+    // --- Requests ---------------------------------------------------------------------------------------------
+
+    // Fills the stream's request from its fields (8.3.1), and checks them (8.2).
+    private fun requestOf(s: Http2Stream): Int {
+        val f = s.fields
+        val r = s.request
+        if (f.tooLarge) return TOO_LARGE
+        r.base = f.base
+        r.headerCount = 0
+        r.hasBody = false
+        var method = -1
+        var scheme = -1
+        var path = -1
+        var authority = -1
+        var host = false
+        var regular = false
+        for (i in 0 until f.count) {
+            if (!valueValid(f, i)) return MALFORMED
+            if (f.nameLength(i) > 0 && getByte(f.base + f.nameStart(i)) == ':'.code.toByte()) {
+                // Pseudo-header fields come first, each once (8.3).
+                if (regular) return MALFORMED
+                when {
+                    nameIs(f, i, METHOD) && method < 0 -> method = i
+                    nameIs(f, i, SCHEME) && scheme < 0 -> scheme = i
+                    nameIs(f, i, PATH) && path < 0 -> path = i
+                    nameIs(f, i, AUTHORITY) && authority < 0 -> authority = i
+                    else -> return MALFORMED
+                }
+                continue
+            }
+            regular = true
+            if (!regularValid(f, i)) return MALFORMED
+            if (nameIs(f, i, CONTENT_LENGTH)) {
+                val length = contentLength(f, i)
+                if (length < 0 || s.contentLength >= 0 && length != s.contentLength) return MALFORMED
+                s.contentLength = length
+            }
+            if (nameIs(f, i, HOST)) host = true
+            if (r.headerCount == MAX_HEADERS) return TOO_LARGE
+            r.addHeader(f.nameStart(i), f.nameLength(i), f.valueStart(i), f.valueLength(i))
+        }
+        if (method < 0) return MALFORMED
+        if (valueIs(f, method, CONNECT)) {
+            if (scheme >= 0 || path >= 0 || authority < 0) return MALFORMED
+        } else if (scheme < 0 || path < 0 || f.valueLength(path) == 0) return MALFORMED
+        r.methodStart = f.valueStart(method)
+        r.methodLength = f.valueLength(method)
+        r.targetStart = if (path >= 0) f.valueStart(path) else 0
+        r.targetLength = if (path >= 0) f.valueLength(path) else 0
+        // A handler finds the authority where an HTTP/1.1 request has it (8.3.1).
+        if (authority >= 0 && !host) {
+            if (r.headerCount == MAX_HEADERS) return TOO_LARGE
+            val name = f.append(HOST)
+            if (name < 0) return TOO_LARGE
+            r.addHeader(name, HOST.size, f.valueStart(authority), f.valueLength(authority))
+        }
+        s.head = valueIs(f, method, HEAD)
+        return WELL_FORMED
+    }
+
+    private fun trailersValid(): Boolean {
+        val f = discarded
+        if (f.tooLarge) return true
+        for (i in 0 until f.count) if (!valueValid(f, i) || !regularValid(f, i)) return false
+        return true
+    }
+
+    // 8.2.1: a lowercase name of visible characters, without a colon.
+    private fun regularValid(f: HeaderList, i: Int): Boolean {
+        val length = f.nameLength(i)
+        if (length == 0) return false
+        for (j in 0 until length) {
+            val b = getByte(f.base + f.nameStart(i) + j).toInt() and 0xFF
+            if (b <= 0x20 || b in 0x41..0x5A || b >= 0x7F || b == ':'.code) return false
+        }
+        for (name in CONNECTION_SPECIFIC) if (nameIs(f, i, name)) return false
+        return !nameIs(f, i, TE) || valueIs(f, i, TRAILERS)
+    }
+
+    // 8.2.1: no NUL, CR or LF, and no whitespace at either end.
+    private fun valueValid(f: HeaderList, i: Int): Boolean {
+        val start = f.base + f.valueStart(i)
+        val length = f.valueLength(i)
+        for (j in 0 until length) {
+            val b = getByte(start + j).toInt()
+            if (b == 0 || b == '\n'.code || b == '\r'.code) return false
+        }
+        if (length == 0) return true
+        val first = getByte(start).toInt()
+        val last = getByte(start + length - 1).toInt()
+        return first != ' '.code && first != '\t'.code && last != ' '.code && last != '\t'.code
+    }
+
+    private fun contentLength(f: HeaderList, i: Int): Long {
+        val length = f.valueLength(i)
+        if (length == 0 || length > 18) return -1
+        var value = 0L
+        for (j in 0 until length) {
+            val d = getByte(f.base + f.valueStart(i) + j) - '0'.code.toByte()
+            if (d !in 0..9) return -1
+            value = value * 10 + d
+        }
+        return value
+    }
+
+    private fun nameIs(f: HeaderList, i: Int, name: ByteArray) = bytesAre(f.base + f.nameStart(i), f.nameLength(i), name)
+    private fun valueIs(f: HeaderList, i: Int, value: ByteArray) = bytesAre(f.base + f.valueStart(i), f.valueLength(i), value)
+
+    private fun bytesAre(at: Long, length: Int, expected: ByteArray): Boolean {
+        if (length != expected.size) return false
+        for (j in expected.indices) if (getByte(at + j) != expected[j]) return false
+        return true
+    }
+
+    // The client has sent the whole request.
+    private fun remoteEnd(s: Http2Stream) {
+        s.remoteClosed = true
+        if (s.contentLength >= 0 && s.received != s.contentLength) return streamError(s.id, PROTOCOL_ERROR)
+        if (s.request.hasBody) return respond(s, 400, null, EMPTY)
+        s.running = true
+        s.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run(s) }
+    }
+
+    private suspend fun run(s: Http2Stream) {
+        try {
+            handler(s.request, s.response)
+            if (!s.response.written) s.response.respond(500, null, EMPTY)
+        } catch (cancelled: CancellationException) {
+            // Cancelled because the stream or the connection ended, or ended by a timeout of its own.
+            if (!s.closed) streamError(s.id, CANCEL)
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (!s.closed) streamError(s.id, INTERNAL_ERROR)
+            handleCoroutineException(context, failure)
+        } finally {
+            s.running = false
+            if (s.closed) {
+                closedRunning--
+                idle.add(s)
+            }
+        }
+    }
+
+    // --- Responses --------------------------------------------------------------------------------------------
+
+    /** Writes the response of [s]: HEADERS, then DATA as far as the flow-control windows let it. */
+    internal fun respond(s: Http2Stream, status: Int, contentType: ByteArray?, body: ByteArray) {
+        check(!s.response.written) { "a response was already written" }
+        require(status in 200..999) { "an HTTP/2 response has a final status" }
+        s.response.written = true
+        if (s.closed || ended) return
+        val empty = body.isEmpty() || s.head
+        responseHead(s.id, status, contentType, body.size, endStream = empty)
+        if (empty) return localEnd(s)
+        s.pending = body
+        s.pendingOffset = 0
+        s.pendingCopied = false
+        send(s)
+    }
+
+    // :status, date, content-type and content-length, without indexing, so the encoder keeps no table.
+    private fun responseHead(id: Int, status: Int, contentType: ByteArray?, contentLength: Int, endStream: Boolean) {
+        val room = 32 + IMF_FIXDATE_LENGTH + 10 + (contentType?.size ?: 0)
+        if (head.size < room) head = ByteArray(room)
+        var n = when (status) {
+            200 -> 8; 204 -> 9; 206 -> 10; 304 -> 11; 400 -> 12; 404 -> 13; 500 -> 14
+            else -> 0
+        }.let { index -> if (index > 0) hpackInteger(head, 0, 7, 0x80, index) else hpackNumber(head, 0, STATUS_INDEX, status) }
+        n = hpackLiteral(head, n, DATE_INDEX, httpDate())
+        if (contentType != null) n = hpackLiteral(head, n, CONTENT_TYPE_INDEX, contentType)
+        n = hpackNumber(head, n, CONTENT_LENGTH_INDEX, contentLength)
+        // A block larger than a frame goes on in CONTINUATION frames.
+        var at = 0
+        while (true) {
+            val size = minOf(n - at, maxFrame)
+            val last = at + size == n
+            val type = if (at == 0) HEADERS else CONTINUATION
+            val flags = (if (last) END_HEADERS else 0) or (if (at == 0 && endStream) END_STREAM else 0)
+            val out = reserve(FRAME_HEADER + size)
+            frameHeader(out, size, type, flags, id)
+            copyToNative(head, at, out + FRAME_HEADER, size)
+            commit(FRAME_HEADER + size)
+            at += size
+            if (last) return
+        }
+    }
+
+    // Sends what the windows allow of the pending body, and waits in [blocked] for the rest (6.9.1).
+    private fun send(s: Http2Stream) {
+        val body = s.pending ?: return
+        while (true) {
+            val left = body.size - s.pendingOffset
+            val n = minOf(left.toLong(), maxFrame.toLong(), s.sendWindow, sendWindow).toInt()
+            if (n <= 0) {
+                if (!s.blocked) {
+                    s.blocked = true
+                    blocked.add(s)
+                }
+                // The handler may reuse its array once it has answered.
+                if (!s.pendingCopied) {
+                    s.pending = body.copyOfRange(s.pendingOffset, body.size)
+                    s.pendingOffset = 0
+                    s.pendingCopied = true
+                }
+                return
+            }
+            val out = reserve(FRAME_HEADER + n)
+            frameHeader(out, n, DATA, if (n == left) END_STREAM else 0, s.id)
+            copyToNative(body, s.pendingOffset, out + FRAME_HEADER, n)
+            commit(FRAME_HEADER + n)
+            s.pendingOffset += n
+            s.sendWindow -= n
+            sendWindow -= n
+            if (n == left) break
+        }
+        s.pending = null
+        localEnd(s)
+    }
+
+    // Lets the blocked streams send again, in the order they were blocked.
+    private fun resume() {
+        var i = 0
+        while (i < blocked.size && sendWindow > 0) {
+            val s = blocked[i]
+            if (s.sendWindow <= 0) {
+                i++
+                continue
+            }
+            blocked.removeAt(i)
+            s.blocked = false
+            send(s)
+        }
+    }
+
+    // The server has sent END_STREAM.
+    private fun localEnd(s: Http2Stream) {
+        if (s.remoteClosed) return close(s, reset = false)
+        // The response came before the whole request: the client may stop sending it (8.1).
+        rst(s.id, NO_ERROR)
+        close(s, reset = true)
+    }
+
+    // --- Streams ----------------------------------------------------------------------------------------------
+
+    private fun find(id: Int): Http2Stream? {
+        for (s in streams) if (s.id == id) return s
+        return null
+    }
+
+    private fun close(s: Http2Stream, reset: Boolean) {
+        if (s.closed) return
+        s.closed = true
+        streams.remove(s)
+        if (s.blocked) {
+            blocked.remove(s)
+            s.blocked = false
+        }
+        s.pending = null
+        remember(s.id, reset)
+        if (s.running) closedRunning++ else idle.add(s)
+        // After a GOAWAY, the connection ends with its last stream. The reader may be waiting for input: a PING
+        // brings some.
+        if (goAwayStream >= 0 && streams.isEmpty() && !reading && !ended) {
+            val out = reserve(FRAME_HEADER + 8)
+            frameHeader(out, 8, PING, 0, 0)
+            for (i in 0 until 8) putByte(out + FRAME_HEADER + i, 0)
+            commit(FRAME_HEADER + 8)
+        }
+    }
+
+    private fun remember(id: Int, reset: Boolean) {
+        closedIds[closedNext] = if (reset) -id else id
+        closedNext = (closedNext + 1) % closedIds.size
+    }
+
+    private fun closedState(id: Int): Int {
+        for (closed in closedIds) {
+            if (closed == id) return CLOSED
+            if (closed == -id) return RESET
+        }
+        return UNKNOWN
+    }
+
+    // 5.4.2
+    private fun streamError(id: Int, code: Int) {
+        if (!ended) rst(id, code)
+        val s = find(id)
+        if (s == null) return remember(id, reset = true)
+        s.job?.cancel()
+        close(s, reset = true)
+    }
+
+    // 5.4.1: the GOAWAY is the last frame read or written.
+    private fun connectionError(code: Int) {
+        if (ended) return
+        goAway(code)
+        ended = true
+    }
+
+    private fun goAway(code: Int) {
+        goAwayStream = lastStream
+        val out = reserve(FRAME_HEADER + 8)
+        frameHeader(out, 8, GOAWAY, 0, 0)
+        put32(out + FRAME_HEADER, lastStream)
+        put32(out + FRAME_HEADER + 4, code)
+        commit(FRAME_HEADER + 8)
+    }
+
+    private fun rst(id: Int, code: Int) {
+        val out = reserve(FRAME_HEADER + 4)
+        frameHeader(out, 4, RST_STREAM, 0, id)
+        put32(out + FRAME_HEADER, code)
+        commit(FRAME_HEADER + 4)
+    }
+
+    private fun windowUpdate(id: Int, increment: Int) {
+        val out = reserve(FRAME_HEADER + 4)
+        frameHeader(out, 4, WINDOW_UPDATE, 0, id)
+        put32(out + FRAME_HEADER, increment)
+        commit(FRAME_HEADER + 4)
+    }
+
+    // The server's preface (3.4).
+    private fun settings() {
+        val out = reserve(FRAME_HEADER + 6)
+        frameHeader(out, 6, SETTINGS, 0, 0)
+        putByte(out + FRAME_HEADER, 0)
+        putByte(out + FRAME_HEADER + 1, MAX_CONCURRENT_STREAMS.toByte())
+        put32(out + FRAME_HEADER + 2, MAX_STREAMS)
+        commit(FRAME_HEADER + 6)
+    }
+
+    // --- Writing ----------------------------------------------------------------------------------------------
+
+    private fun reserve(n: Int): Long {
+        if (!flushing) return connection.reserve(n)
+        if (sideLength + n > sideCapacity) {
+            val capacity = maxOf(2 * sideCapacity, sideLength + n, 16384)
+            val bigger = NativeMemory.allocate(capacity.toLong())
+            if (side != 0L) {
+                copyMemory(side, bigger, sideLength)
+                NativeMemory.free(side, sideCapacity.toLong())
+            }
+            side = bigger
+            sideCapacity = capacity
+        }
+        return side + sideLength
+    }
+
+    private fun commit(n: Int) {
+        if (flushing) sideLength += n else connection.commit(n)
+        wake()
+    }
+
+    private fun wake() {
+        val writer = writerIdle ?: return
+        writerIdle = null
+        writer.resume(Unit)
+    }
+
+    private suspend fun write() {
+        try {
+            while (true) {
+                if (connection.pendingOutput == 0 && sideLength > 0) {
+                    val out = connection.reserve(sideLength)
+                    copyMemory(side, out, sideLength)
+                    connection.commit(sideLength)
+                    sideLength = 0
+                }
+                if (connection.pendingOutput + sideLength < MAX_BACKLOG / 2) readerWaits?.let {
+                    readerWaits = null
+                    it.resume(Unit)
+                }
+                if (connection.pendingOutput == 0) {
+                    if (outputDone) return
+                    suspendCancellableCoroutine { writerIdle = it }
+                    continue
+                }
+                flushing = true
+                try {
+                    connection.flush()
+                } finally {
+                    flushing = false
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            // The peer is gone, or the socket failed: the connection cannot go on.
+            ended = true
+            handleCoroutineException(context, failure)
+            context.job.cancel()
+        }
+    }
+
+    private fun free() {
+        for (s in idle) s.fields.free()
+        idle.clear()
+        discarded.free()
+        if (carry != 0L) NativeMemory.free(carry, (FRAME_HEADER + MAX_FRAME).toLong())
+        if (block != 0L) NativeMemory.free(block, blockCapacity.toLong())
+        if (side != 0L) NativeMemory.free(side, sideCapacity.toLong())
+    }
+
+    private companion object {
+        const val UNKNOWN = 0
+        const val CLOSED = 1
+        const val RESET = 2
+    }
+}
+
+private fun u8(at: Long) = getByte(at).toInt() and 0xFF
+private fun u16(at: Long) = (u8(at) shl 8) or u8(at + 1)
+private fun u32(at: Long): Long = (u16(at).toLong() shl 16) or u16(at + 2).toLong()
+private fun int31(at: Long): Int = (u32(at) and MAX_WINDOW).toInt()
+private fun length24(at: Long) = (u8(at) shl 16) or (u8(at + 1) shl 8) or u8(at + 2)
+
+private fun put32(at: Long, value: Int) {
+    putByte(at, (value ushr 24).toByte())
+    putByte(at + 1, (value ushr 16).toByte())
+    putByte(at + 2, (value ushr 8).toByte())
+    putByte(at + 3, value.toByte())
+}
+
+private fun frameHeader(at: Long, length: Int, type: Int, flags: Int, stream: Int) {
+    putByte(at, (length ushr 16).toByte())
+    putByte(at + 1, (length ushr 8).toByte())
+    putByte(at + 2, length.toByte())
+    putByte(at + 3, type.toByte())
+    putByte(at + 4, flags.toByte())
+    put32(at + 5, stream)
+}

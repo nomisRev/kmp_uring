@@ -18,6 +18,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
  * and [chunkLength] show it where it lies, and [release] hands the buffer back. Nothing is copied on the way.
  *
  * Writing: [write] stages bytes in the native write buffer. [flush] retries partial sends.
+ *
+ * On a server with [UringConfig.tls] the handler starts after the handshake, and sees plaintext: a chunk is a record's
+ * worth, decrypted into a buffer of the ring's, and [flush] encrypts. When the handler returns, close_notify is sent.
  */
 class TcpConnection internal constructor(
     private val proactor: Proactor,
@@ -30,16 +33,28 @@ class TcpConnection internal constructor(
     internal var recvArmed = false
     internal var done = false
 
+    /** Receiving stops while the handler holds [UringConfig.recvBuffersPerConnection] chunks; [release] resumes it. */
+    internal var paused = false
+
     /** The handler has ended and our side is shut, but input is still read and dropped: see [Proactor.finished]. */
     internal var lingering = false
-    internal var lingerTimer = 0
-    internal var lingerGeneration = 0
+    // Its timer: the deadline of its handshake, then its linger.
+    internal var timer = 0
+    internal var timerGeneration = 0
+    private var handshaking = false
 
-    // Received chunks not yet released: buffer ids and lengths, a growing ring.
+    // Received chunks not yet released: buffer ids and lengths, a growing ring. An id below 0 is a chunk copied out of
+    // the pool, at offset -1 - id of the spill.
     private var ids = IntArray(16)
     private var lengths = IntArray(16)
     private var head = 0
     private var count = 0
+
+    // Chunks past the connection's share of the pool, copied out (see received): appended, and freed with the last.
+    private var spill = 0L
+    private var spillCapacity = 0
+    private var spillLength = 0
+    private var spilled = 0
     private var eof = false
     private var readError = 0
     // A null reader/writer during an active operation means the connection Job owns
@@ -61,6 +76,17 @@ class TcpConnection internal constructor(
     internal var sending = false
         private set
     private var writer: CancellableContinuation<Unit>? = null
+    // The send under way is of what OpenSSL wrote on a read, and no flush waits for it. Its errno if it failed.
+    private var backgroundSend = false
+    private var backgroundSendError = -1
+
+    internal var tls: TlsSession? = null
+
+    /** The connection is TLS: its handshake is done. */
+    val isTls: Boolean get() = tls != null
+
+    /** The protocol that ALPN agreed on: one of [TlsConfig.applicationProtocols], or null. */
+    val applicationProtocol: String? get() = tls?.protocol
 
     /** Waits for input: true with a chunk at [chunkAddress], false once the peer has closed and all is read. */
     suspend inline fun receive(): Boolean = receive(stopOnShutdown = false)
@@ -68,12 +94,15 @@ class TcpConnection internal constructor(
     /** With [stopOnShutdown], a wait for the next request also ends on [Server.complete]. What has arrived is still read. */
     suspend inline fun receive(stopOnShutdown: Boolean): Boolean {
         if (needsInput()) {
-            if (stopOnShutdown && isClosing) return false
-            try {
-                awaitIo(write = false, stopOnShutdown)
-            } finally {
-                clearReader()
-            }
+            // Over TLS, what arrived may not complete a record.
+            do {
+                if (stopOnShutdown && isClosing) return false
+                try {
+                    awaitIo(write = false, stopOnShutdown)
+                } finally {
+                    clearReader()
+                }
+            } while (needsMoreInput())
         }
         if (stopOnShutdown && isClosing && !hasMoreInput) return false
         return inputReady()
@@ -84,6 +113,13 @@ class TcpConnection internal constructor(
 
     @PublishedApi
     internal fun inputReady(): Boolean {
+        val t = tls
+        if (t != null) {
+            if (t.plainLength > 0) return true
+            t.failure?.let { throw TlsException(it) }
+            if (readError != 0 && !t.closed) throw ioFailure("recv", readError)
+            return false
+        }
         if (count > 0) return true
         if (readError != 0) throw ioFailure("recv", readError)
         return false
@@ -93,7 +129,38 @@ class TcpConnection internal constructor(
     internal fun needsInput(): Boolean {
         checkOwner()
         check(!done && !reading) { "receive requires one active reader" }
-        return count == 0 && !eof
+        val t = tls ?: return count == 0 && !eof
+        return !tlsInput(t)
+    }
+
+    @PublishedApi
+    internal fun needsMoreInput(): Boolean = tls != null && needsInput()
+
+    // Decrypts what has arrived, a record at a time: true with plaintext, or when no more will come.
+    private fun tlsInput(t: TlsSession): Boolean {
+        if (t.plainLength > 0 || t.inputEnded) return true
+        while (true) {
+            while (count > 0 && !t.absorbedEnough) {
+                t.absorb(headAddress(), lengths[head])
+                releaseChunk()
+            }
+            val decrypted = t.decrypt()
+            sendReadOutput(t)
+            if (decrypted) return true
+            if (count == 0) return eof
+        }
+    }
+
+    // What OpenSSL wrote on a read, as an alert or the answer to a key update, goes out even when the handler writes
+    // nothing. A send under way takes it along (see sent). Otherwise it goes in the background, from the TLS session's
+    // own buffer, so the handler can still write to its output, and a flush meanwhile joins that send.
+    private fun sendReadOutput(t: TlsSession) {
+        if (sending || flushing || done || writeFailed || !t.hasOutput || !t.collectOutput()) return
+        outSent = 0
+        backgroundSend = true
+        sending = true
+        writer = null
+        proactor.send(this, t.cipher, t.cipherLength)
     }
 
     // The proactor never drains completions or runs cancellation callbacks inline
@@ -128,8 +195,14 @@ class TcpConnection internal constructor(
     internal fun register(continuation: CancellableContinuation<Unit>?, write: Boolean, stopOnShutdown: Boolean) {
         if (write) {
             if (continuation?.isActive == false) return
-            proactor.send(this, out, outLength)
             writer = continuation
+            if (backgroundSend) {
+                // The flush joins it: sent() sends what the flush added, then resumes the flush.
+                backgroundSend = false
+                return
+            }
+            val t = tls
+            if (t == null) proactor.send(this, out, outLength) else proactor.send(this, t.cipher, t.cipherLength)
             sending = true
         } else {
             answered = false
@@ -149,16 +222,35 @@ class TcpConnection internal constructor(
         reader = null
     }
 
-    /** Chunks are queued that no [release] has handed back yet. */
-    val hasMoreInput: Boolean get() = count > 0
+    /** A chunk can be read without waiting: one is queued that no [release] has handed back yet. */
+    val hasMoreInput: Boolean get() {
+        val t = tls ?: return count > 0
+        checkOwner()
+        if (t.plainLength > 0) return true
+        if (count == 0 && !t.hasPendingInput()) return false
+        return tlsInput(t) && t.plainLength > 0
+    }
 
     val chunkAddress: Long get() {
         checkOwner()
+        tls?.let {
+            check(it.plainLength > 0)
+            return it.plain
+        }
         check(count > 0)
-        return proactor.buffers.address(ids[head])
+        return headAddress()
+    }
+
+    private fun headAddress(): Long {
+        val id = ids[head]
+        return if (id >= 0) proactor.buffers.address(id) else spill + (-1 - id)
     }
     val chunkLength: Int get() {
         checkOwner()
+        tls?.let {
+            check(it.plainLength > 0)
+            return it.plainLength
+        }
         check(count > 0)
         return lengths[head]
     }
@@ -166,19 +258,65 @@ class TcpConnection internal constructor(
     /** Hands the current chunk's buffer back to the kernel; its bytes must not be read after. */
     fun release() {
         checkOwner()
-        check(count > 0)
-        proactor.buffers.recycle(ids[head])
-        head = (head + 1) and (ids.size - 1)
-        count--
+        val t = tls
+        if (t == null) return releaseChunk()
+        check(t.plainLength > 0)
+        t.releasePlain()
     }
 
+    private fun releaseChunk() {
+        check(count > 0)
+        val id = ids[head]
+        if (id >= 0) proactor.buffers.recycle(id)
+        else if (--spilled == 0) {
+            Linux.free(spill, spillCapacity.toLong())
+            spill = 0
+            spillCapacity = 0
+            spillLength = 0
+        }
+        head = (head + 1) and (ids.size - 1)
+        count--
+        if (paused && count <= proactor.recvBuffersPerConnection / 2) {
+            paused = false
+            // Otherwise the cancel is still under way, and its completion arms the receive again.
+            if (!recvArmed && !done && !eof) proactor.armRecv(this)
+        }
+    }
+
+    internal val queued: Int get() = count
+
+    // The receive pauses once the connection holds its share, but the kernel goes on filling buffers until the cancel
+    // takes: many, while the ring's thread waits for a processor. Those are copied out, and go back to the pool at once.
     internal fun received(id: Int, length: Int) {
         if (count == ids.size) grow()
         val at = (head + count) and (ids.size - 1)
-        ids[at] = id
+        if (count - spilled < proactor.recvBuffersPerConnection) ids[at] = id
+        else {
+            ids[at] = -1 - spillOut(proactor.buffers.address(id), length)
+            proactor.buffers.recycle(id)
+        }
         lengths[at] = length
         count++
         wakeReader()
+    }
+
+    private fun spillOut(from: Long, length: Int): Int {
+        if (spillLength + length > spillCapacity) {
+            val capacity = maxOf(2L * spillCapacity, spillLength.toLong() + length, 65536L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            check(spillLength + length <= capacity) { "more than 2 GiB past the receive pause" }
+            val bigger = Linux.allocate(capacity.toLong())
+            if (spill != 0L) {
+                copyMemory(spill, bigger, spillLength)
+                Linux.free(spill, spillCapacity.toLong())
+            }
+            spill = bigger
+            spillCapacity = capacity
+        }
+        copyMemory(from, spill + spillLength, length)
+        val offset = spillLength
+        spillLength += length
+        spilled++
+        return offset
     }
 
     internal fun endOfInput(result: Int) {
@@ -262,10 +400,33 @@ class TcpConnection internal constructor(
     @PublishedApi
     internal fun beginFlush(): Boolean {
         checkOwner()
+        if (backgroundSendError >= 0) {
+            failFlush()
+            throw ioFailure("send", backgroundSendError)
+        }
         check(!done && !flushing && !writeFailed)
         reserved = 0
+        val t = tls
+        if (t == null) {
+            outSent = 0
+            flushing = outLength != 0
+            return flushing
+        }
+        if (outLength > 0) {
+            try {
+                t.encrypt(out, outLength)
+            } catch (failure: Throwable) {
+                failFlush()
+                throw failure
+            }
+            outLength = 0
+        }
+        if (backgroundSend) {
+            flushing = true
+            return true
+        }
         outSent = 0
-        flushing = outLength != 0
+        flushing = t.collectOutput()
         return flushing
     }
 
@@ -281,15 +442,38 @@ class TcpConnection internal constructor(
     internal fun sent(res: Int) {
         check(sending)
         val w = writer
-        val active = w?.isActive ?: job.isActive
+        val active = if (backgroundSend) !done else w?.isActive ?: job.isActive
         if (res > 0) outSent += res
-        if (res > 0 && outSent < outLength && active && !done) {
-            proactor.send(this, out + outSent, outLength - outSent)
-            return
+        val t = tls
+        if (res > 0 && active && !done) {
+            val length = t?.cipherLength ?: outLength
+            if (outSent < length) {
+                proactor.send(this, (t?.cipher ?: out) + outSent, length - outSent)
+                return
+            }
+            // What OpenSSL wrote while this was sent, as on a read that brought a key update, goes before the flush ends.
+            if (t != null && t.nextOutput()) {
+                outSent = 0
+                proactor.send(this, t.cipher, t.cipherLength)
+                return
+            }
         }
         sending = false
         writer = null
+        t?.sent()
+        if (backgroundSend) {
+            // Nobody waits for it, and the handler may be writing: a failure is for the next flush.
+            backgroundSend = false
+            if (res <= 0) backgroundSendError = -res
+            return
+        }
         outLength = 0
+        // A buffer that grew for large output is not kept for the rest of the connection.
+        if (outCapacity > proactor.writeBufferSize) {
+            proactor.giveWriteBuffer(out, outCapacity)
+            out = 0
+            outCapacity = 0
+        }
         if (res <= 0 || !active) writeFailed = true else answered = true
         if (!active) return
         val result = if (res > 0) Result.success(Unit) else Result.failure(ioFailure("send", -res))
@@ -318,16 +502,88 @@ class TcpConnection internal constructor(
 
     // --- Lifecycle --------------------------------------------------------------------------------------------
 
+    // A wait for input does not show that the peer has read the output before it. So a handler that ends after one, as
+    // at a stop or a timeout, lingers too while the peer has not acknowledged all of it (RFC 9112, 9.6).
     internal fun finish(completed: Boolean) {
         done = true
-        while (count > 0) release()
-        proactor.finished(this, linger = completed && answered && !eof && !sending && !writeFailed)
+        while (count > 0) releaseChunk()
+        tls?.releasePlain()
+        val linger = completed && !eof && !sending && !writeFailed && (answered || proactor.unacknowledged(fd) > 0)
+        proactor.finished(this, linger)
     }
 
     internal fun releaseBuffers() {
         if (out != 0L) {
             proactor.giveWriteBuffer(out, outCapacity)
             out = 0
+        }
+        tls?.free()
+        tls = null
+    }
+
+    // --- TLS --------------------------------------------------------------------------------------------------
+
+    /** The body of a connection on a TLS server: the handshake, [handler], then close_notify (RFC 8446, 6.1). */
+    internal suspend fun serveTls(context: TlsContext, handler: suspend (TcpConnection) -> Unit) {
+        val t = TlsSession(context, proactor)
+        tls = t
+        // All timers taken: the ring is at capacity.
+        if (!proactor.startHandshakeTimer(this, context.handshakeMillis)) return
+        handshaking = true
+        val ready = try {
+            handshake(t)
+        } finally {
+            handshaking = false
+            proactor.cancelConnectionTimer(this)
+        }
+        if (!ready) return
+        handler(this)
+        if (done || writeFailed || flushing || t.failure != null || backgroundSendError >= 0) return
+        // As without TLS, output the handler did not flush is not sent.
+        outLength = 0
+        t.closeNotify()
+        try {
+            flush()
+        } catch (_: UringException) {
+            // The peer has gone: nobody is left to tell.
+        }
+    }
+
+    /** The handshake has taken too long: the reads and sends it waits for end, and so does it. */
+    internal fun handshakeExpired() {
+        if (handshaking && !done) abort()
+    }
+
+    // False when the peer failed it or went, or took too long, or the server stops first. Its alert is sent then too.
+    private suspend fun handshake(t: TlsSession): Boolean {
+        while (true) {
+            while (count > 0 && !t.absorbedEnough) {
+                t.absorb(headAddress(), lengths[head])
+                releaseChunk()
+            }
+            val state = t.handshake()
+            if (state == TlsSession.HANDSHAKE_WANTS_INPUT && count > 0) continue
+            if (t.hasOutput) {
+                try {
+                    flush()
+                } catch (_: UringException) {
+                    return false
+                }
+            }
+            when {
+                state == TlsSession.HANDSHAKE_DONE -> return true
+                state == TlsSession.HANDSHAKE_FAILED || isClosing -> return false
+                // The peer's answer can arrive while the flight goes out, and no read waits for it then.
+                count > 0 -> continue
+                eof -> return false
+            }
+            checkOwner()
+            check(!reading)
+            try {
+                awaitIo(write = false, stopOnShutdown = true)
+            } finally {
+                clearReader()
+            }
         }
     }
 }

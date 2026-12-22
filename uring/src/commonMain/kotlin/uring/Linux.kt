@@ -13,6 +13,7 @@ internal object Linux {
     val SYS_GETSOCKNAME = nr(204, 51)
     val SYS_SETSOCKOPT = nr(208, 54)
     val SYS_SHUTDOWN = nr(210, 48)
+    val SYS_IOCTL = nr(29, 16)
     val SYS_CLOSE = nr(57, 3)
     val SYS_WRITE = nr(64, 1)
     val SYS_MMAP = nr(222, 9)
@@ -27,9 +28,11 @@ internal object Linux {
     const val EPIPE = 32
     const val ETIME = 62
     const val EADDRINUSE = 98
+    const val ENETUNREACH = 101
     const val ECONNRESET = 104
     const val ENOBUFS = 105
     const val ETIMEDOUT = 110
+    const val EHOSTUNREACH = 113
     const val ECANCELED = 125
 
     const val AF_INET = 2L
@@ -42,6 +45,7 @@ internal object Linux {
     const val TCP_NODELAY = 1L
     const val SHUT_WR = 1L
     const val SHUT_RDWR = 2L
+    const val SIOCOUTQ = 0x5411L
 
     const val PROT_RW = 3L
     const val MAP_SHARED = 1L
@@ -89,24 +93,31 @@ internal object Linux {
 
     /**
      * [count] TCP listeners on every IPv4 address, one for each ring, all on [port] or on the free port that 0 asks for.
-     * SO_REUSEPORT lets them share it, and would let another server of this user share it too. So a port is first
-     * bound without that option, which fails when somebody listens there.
+     * SO_REUSEPORT lets them share it. The first one takes the option only once it listens, and it cannot listen when
+     * somebody else listens there, or does so first while both are bound. So two servers that start at once do not
+     * share the port. Another socket of this user that sets the option itself still can.
      */
     fun listen(port: Int, backlog: Int, count: Int): IntArray {
-        if (count > 1 && port != 0) close(bind(port, shared = false))
         val fds = IntArray(count) { -1 }
+        val scratch = allocate(4096)
         try {
+            putInt(scratch, 1)
             var bound = port
             for (i in 0 until count) {
-                fds[i] = bind(bound, shared = count > 1)
-                check(syscall6(SYS_LISTEN, fds[i].toLong(), backlog.toLong()), "listen")
+                fds[i] = bind(bound, shared = i > 0, scratch)
+                val listening = syscall6(SYS_LISTEN, fds[i].toLong(), backlog.toLong())
+                if (listening == -EADDRINUSE.toLong()) throw PortTakenException("port $bound is in use")
+                check(listening, "listen")
+                if (i == 0 && count > 1) check(syscall6(SYS_SETSOCKOPT, fds[0].toLong(), SOL_SOCKET, SO_REUSEPORT, scratch, 4), "setsockopt")
                 bound = portOf(fds[i])
             }
+            return fds
         } catch (failure: Throwable) {
             for (fd in fds) if (fd >= 0) close(fd)
             throw failure
+        } finally {
+            free(scratch, 4096)
         }
-        return fds
     }
 
     fun portOf(fd: Int): Int {
@@ -120,12 +131,10 @@ internal object Linux {
         }
     }
 
-    private fun bind(port: Int, shared: Boolean): Int {
+    // [scratch] holds the int 1 at 0, and room for an address at 64.
+    private fun bind(port: Int, shared: Boolean, scratch: Long): Int {
         val fd = check(syscall6(SYS_SOCKET, AF_INET, SOCK_STREAM or SOCK_CLOEXEC, 0), "socket").toInt()
-        var scratch = 0L
         try {
-            scratch = allocate(4096)
-            putInt(scratch, 1)
             for ([level, option] in listOf(SOL_SOCKET to SO_REUSEADDR, SOL_SOCKET to SO_REUSEPORT, IPPROTO_TCP to TCP_NODELAY)) {
                 if (option == SO_REUSEPORT && !shared) continue
                 check(syscall6(SYS_SETSOCKOPT, fd.toLong(), level, option, scratch, 4), "setsockopt")
@@ -141,8 +150,6 @@ internal object Linux {
         } catch (failure: Throwable) {
             close(fd)
             throw failure
-        } finally {
-            if (scratch != 0L) free(scratch, 4096)
         }
         return fd
     }
@@ -154,12 +161,15 @@ open class UringException(message: String) : RuntimeException(message)
 class PortTakenException(message: String) : UringException(message)
 
 /** The peer reset the connection or can no longer be reached. A handler that ends with it is not reported. */
-class PeerGoneException(message: String) : UringException(message)
+open class PeerGoneException(message: String) : UringException(message)
+
+/** The peer broke the TLS protocol, or OpenSSL failed on what it sent. Not reported either. */
+class TlsException(message: String) : PeerGoneException(message)
 
 internal fun ioFailure(what: String, errno: Int): UringException {
     val message = "$what failed: errno $errno"
     return when (errno) {
-        Linux.ECONNRESET, Linux.EPIPE, Linux.ETIMEDOUT -> PeerGoneException(message)
+        Linux.ECONNRESET, Linux.EPIPE, Linux.ETIMEDOUT, Linux.EHOSTUNREACH, Linux.ENETUNREACH -> PeerGoneException(message)
         else -> UringException(message)
     }
 }

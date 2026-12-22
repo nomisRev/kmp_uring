@@ -31,6 +31,15 @@ private val FIELD = BooleanArray(256).also { t ->
     t[HTAB.toInt()] = true
 }
 
+// What Host may hold (RFC 9110, 7.2): the characters of uri-host and port (RFC 3986, 3.2.2), as Go checks them.
+private val HOST = BooleanArray(256).also { t ->
+    for (c in '0'..'9') t[c.code] = true
+    for (c in 'a'..'z') t[c.code] = true
+    for (c in 'A'..'Z') t[c.code] = true
+    for (c in "-._~%!$&'()*+,;=:[]") t[c.code] = true
+}
+
+private val HOST_NAME = "host".encodeToByteArray()
 private val CONTENT_LENGTH = "content-length".encodeToByteArray()
 private val TRANSFER_ENCODING = "transfer-encoding".encodeToByteArray()
 private val CONNECTION = "connection".encodeToByteArray()
@@ -43,6 +52,10 @@ class HttpRequest @PublishedApi internal constructor() {
     /** Where the head lies; every offset below is from here. */
     var base: Long = 0
         internal set
+
+    /** Where the method starts: after the empty lines that came before the request line, in HTTP/1.1. */
+    var methodStart = 0
+        internal set
     var methodLength = 0
         internal set
     var targetStart = 0
@@ -50,7 +63,7 @@ class HttpRequest @PublishedApi internal constructor() {
     var targetLength = 0
         internal set
 
-    /** 0 for HTTP/1.0, 1 for HTTP/1.1. */
+    /** 0 for HTTP/1.0, 1 for HTTP/1.1 and the later HTTP/1.x, which are served as HTTP/1.1 (RFC 9110, 2.5). */
     var minorVersion = 1
         internal set
     var headerCount = 0
@@ -70,7 +83,7 @@ class HttpRequest @PublishedApi internal constructor() {
 
     fun pathByte(i: Int): Byte = getByte(base + targetStart + i)
 
-    fun methodIs(method: ByteArray): Boolean = equalsAt(0, methodLength, method)
+    fun methodIs(method: ByteArray): Boolean = equalsAt(methodStart, methodLength, method)
 
     fun pathEquals(path: ByteArray): Boolean = targetLength >= path.size && equalsAt(targetStart, path.size, path) &&
         (targetLength == path.size || pathByte(path.size) == '?'.code.toByte())
@@ -112,6 +125,14 @@ class HttpRequest @PublishedApi internal constructor() {
         return null
     }
 
+    internal fun addHeader(nameStart: Int, nameLength: Int, valueStart: Int, valueLength: Int) {
+        val i = 4 * headerCount++
+        headers[i] = nameStart
+        headers[i + 1] = nameLength
+        headers[i + 2] = valueStart
+        headers[i + 3] = valueLength
+    }
+
     internal fun equalsAt(start: Int, length: Int, expected: ByteArray): Boolean {
         if (length != expected.size) return false
         for (i in expected.indices) if (getByte(base + start + i) != expected[i]) return false
@@ -146,7 +167,7 @@ class HttpRequest @PublishedApi internal constructor() {
 
 /**
  * Parses the head at `[address, address + length)` into [request]: its length with the final CRLF, [HEAD_INCOMPLETE]
- * when it has not all arrived, or [BAD_REQUEST] / [HEADERS_TOO_LARGE].
+ * when it has not all arrived, or [BAD_REQUEST] / [HEADERS_TOO_LARGE]. The empty lines before it are part of it.
  */
 @PublishedApi
 internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
@@ -154,11 +175,21 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     val end = address + length
     var p = address
 
+    // A server SHOULD ignore at least one empty line before the request line (RFC 9112, 2.2), so it ignores them all:
+    // with the head, they count toward its limit.
+    while (p < end && getByte(p) == CR) {
+        if (p + 1 == end) return HEAD_INCOMPLETE
+        if (getByte(p + 1) != LF) return BAD_REQUEST
+        p += 2
+    }
+    val method = p
+
     // request-line = method SP request-target SP HTTP-version CRLF (RFC 9112, 3)
     while (p < end && TCHAR[getByte(p).toInt() and 0xFF]) p++
     if (p == end) return HEAD_INCOMPLETE
-    if (p == address || getByte(p) != SP) return BAD_REQUEST
-    request.methodLength = (p - address).toInt()
+    if (p == method || getByte(p) != SP) return BAD_REQUEST
+    request.methodStart = (method - address).toInt()
+    request.methodLength = (p - method).toInt()
     p++
     val target = p
     while (p < end) {
@@ -168,6 +199,7 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     }
     if (p == end) return HEAD_INCOMPLETE
     if (p == target || getByte(p) != SP) return BAD_REQUEST
+    if (!hasTargetForm(target, p, request)) return BAD_REQUEST
     request.targetStart = (target - address).toInt()
     request.targetLength = (p - target).toInt()
     p++
@@ -176,8 +208,8 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
         getByte(p + 6) != '.'.code.toByte()
     ) return BAD_REQUEST
     request.minorVersion = when (getByte(p + 7)) {
-        '1'.code.toByte() -> 1
         '0'.code.toByte() -> 0
+        in '1'.code.toByte()..'9'.code.toByte() -> 1
         else -> return BAD_REQUEST
     }
     if (getByte(p + 8) != CR || getByte(p + 9) != LF) return BAD_REQUEST
@@ -188,6 +220,7 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     var hasBody = false
     var keepAlive = request.minorVersion == 1
     var close = false
+    var hosts = 0
     while (true) {
         if (p == end) return HEAD_INCOMPLETE
         if (getByte(p) == CR) {
@@ -223,6 +256,11 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
         val valueStart = (value - address).toInt()
         val valueLength = (valueEnd - value).toInt()
         when (nameLength) {
+            4 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, HOST_NAME)) {
+                // One Host, whose value is a host and port or empty (RFC 9112, 3.2).
+                if (++hosts > 1) return BAD_REQUEST
+                for (i in 0 until valueLength) if (!HOST[getByte(value + i).toInt() and 0xFF]) return BAD_REQUEST
+            }
             14 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, CONTENT_LENGTH) &&
                 !(valueLength == 1 && getByte(value) == '0'.code.toByte())
             ) hasBody = true
@@ -234,10 +272,37 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
             }
         }
     }
+    // An HTTP/1.1 request without Host is refused (RFC 9112, 3.2).
+    if (hosts == 0 && request.minorVersion == 1) return BAD_REQUEST
     request.headerCount = count
     request.hasBody = hasBody
     request.keepAlive = keepAlive && !close
     return (p - address).toInt()
+}
+
+private val CONNECT = "CONNECT".encodeToByteArray()
+
+/**
+ * Whether the target in `[start, end)` has one of the forms of RFC 9112, 3.2, which an invalid request line is
+ * refused for (RFC 9112, 3): origin-form starts with `/`, asterisk-form is `*`, absolute-form starts with a scheme and
+ * `:` (RFC 3986, 3.1), and authority-form is CONNECT's. Its other bytes are taken as they are, as Go takes them.
+ */
+private fun hasTargetForm(start: Long, end: Long, request: HttpRequest): Boolean {
+    val first = getByte(start).toInt()
+    if (first == '/'.code) return true
+    if (first == '*'.code) return end - start == 1L
+    if (request.equalsAt(request.methodStart, request.methodLength, CONNECT)) return true
+    if (first !in 'a'.code..'z'.code && first !in 'A'.code..'Z'.code) return false
+    var p = start + 1
+    while (p < end) {
+        val b = getByte(p).toInt()
+        if (b == ':'.code) return true
+        val schemeByte = b in 'a'.code..'z'.code || b in 'A'.code..'Z'.code || b in '0'.code..'9'.code ||
+            b == '+'.code || b == '-'.code || b == '.'.code
+        if (!schemeByte) return false
+        p++
+    }
+    return false
 }
 
 // "HTTP" as a little-endian int.

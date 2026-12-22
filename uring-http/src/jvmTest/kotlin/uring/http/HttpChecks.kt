@@ -3,11 +3,16 @@ package uring.http
 import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
@@ -18,13 +23,16 @@ import uring.UringConfig
 
 private const val PORT = 18182
 private const val GET = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
-private const val KEPT = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
-private const val LAST = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
+// Responses are compared with the value of their Date replaced by this one, once it is checked to be an IMF-fixdate.
+internal const val DATE = "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"
+private const val KEPT = "HTTP/1.1 200 OK\r\n${DATE}Content-Length: 2\r\n\r\nok"
+private const val LAST = "HTTP/1.1 200 OK\r\n${DATE}Connection: close\r\nContent-Length: 2\r\n\r\nok"
 private val OK = "ok".encodeToByteArray()
 private val X = "x".encodeToByteArray()
 
 // How HTTP connections end when the server stops (RFC 9112, 9.6). Run by scripts/check-uring.sh.
 fun main() {
+    dates()
     // A handler at work when the server stops: its response is the last, and the request behind it is not taken.
     stopping(GET + GET, LAST) { _, response, entered, go ->
         entered.countDown()
@@ -41,7 +49,7 @@ fun main() {
     val server = Server(UringConfig(port = PORT)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.started()
     connect().use { idle ->
         idle.send(GET)
-        check(String(idle.getInputStream().readNBytes(KEPT.length)) == KEPT)
+        check(String(idle.getInputStream().readNBytes(KEPT.length)).dated() == KEPT)
         connect().use {
             it.send("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
             check(it.rest() == LAST)
@@ -50,33 +58,69 @@ fun main() {
         check(idle.rest() == "")
     }
     splitHeads()
+    requestLines()
     connectionField()
     lastResponseIsWhole()
     println("HTTP checks passed")
 }
 
+// The Date of every response (RFC 9110, 6.6.1): IMF-fixdate as java.time formats it, from 0000 to 9999, and now.
+private fun dates() {
+    val format = DateTimeFormatter.ofPattern("EEE, dd MMM uuuu HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
+    val random = Random(1)
+    val first = Instant.parse("0000-01-01T00:00:00Z").epochSecond
+    val last = Instant.parse("9999-12-31T23:59:59Z").epochSecond
+    val edges = listOf(first, last, -1, 0, 784_111_777, 951_782_400, 951_868_799, 4_107_542_399, 4_107_542_400, 1_798_675_200)
+    for (seconds in edges + List(100_000) { random.nextLong(first, last + 1) }) {
+        val expected = format.format(Instant.ofEpochSecond(seconds))
+        check(String(imfFixdate(seconds)) == expected) { "$seconds: ${String(imfFixdate(seconds))}, not $expected" }
+    }
+    val server = Server(UringConfig(port = 0)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.started()
+    Socket("127.0.0.1", server.port).use { socket ->
+        socket.soTimeout = 5000
+        repeat(3) { round ->
+            if (round > 0) Thread.sleep(1100)
+            val before = Instant.now().epochSecond
+            socket.send(GET)
+            val head = String(socket.getInputStream().readNBytes(KEPT.length))
+            val after = Instant.now().epochSecond
+            check(head.dated() == KEPT) { head }
+            val sent = Instant.from(format.parse(head.substringAfter("Date: ").substringBefore("\r\n"))).epochSecond
+            check(sent in before..after) { "$sent outside $before..$after" }
+        }
+    }
+    runBlocking { check(server.stop(5.seconds, 10.seconds)) }
+}
+
+private val IMF_FIXDATE = Regex(
+    "Date: (Mon|Tue|Wed|Thu|Fri|Sat|Sun), \\d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \\d{4} \\d{2}:\\d{2}:\\d{2} GMT\r\n",
+)
+
+/** The responses in this text with the value of each well-formed Date replaced by the one in [DATE]. */
+internal fun String.dated(): String = replace(IMF_FIXDATE, DATE)
+
 // Heads split across receives, wherever the split falls, and however much comes behind them.
 private fun splitHeads() {
-    for (size in listOf(64, 128, 8192)) {
+    for (size in listOf(64, 128, 8192, 65536)) {
         val server = Server(UringConfig(port = 0, recvBufferSize = size, recvBuffers = 16)) {
             it.serveHttp { request, response -> response.respond(200, null, request.header(X)!!.encodeToByteArray()) }
         }.started()
         for (count in listOf(1, 500, 5000)) Socket("127.0.0.1", server.port).use { socket ->
             socket.soTimeout = 5000
             val writer = thread {
-                socket.send((1..count).joinToString("") { "GET / HTTP/1.1\r\nX: $it\r\n\r\n" })
+                socket.send((1..count).joinToString("") { "GET / HTTP/1.1\r\nHost: a\r\nX: $it\r\n\r\n" })
                 socket.shutdownOutput()
             }
             val answer = socket.rest()
             writer.join()
-            val expected = (1..count).joinToString("") { "HTTP/1.1 200 OK\r\nContent-Length: ${"$it".length}\r\n\r\n$it" }
+            val expected = (1..count).joinToString("") { "HTTP/1.1 200 OK\r\n${DATE}Content-Length: ${"$it".length}\r\n\r\n$it" }
             check(answer == expected) { "$count requests, buffers of $size: ${answer.takeLast(200)}" }
         }
         // The limit of a head holds whether or not it is split.
         for ((length, status) in listOf(8191 to "200", 8192 to "200", 8193 to "431", 20_000 to "431")) {
             Socket("127.0.0.1", server.port).use { socket ->
                 socket.soTimeout = 5000
-                val before = "GET / HTTP/1.1\r\nConnection: close\r\nX: 1\r\nY: "
+                val before = "GET / HTTP/1.1\r\nConnection: close\r\nHost: a\r\nX: 1\r\nY: "
                 socket.send(before + "y".repeat(length - before.length - 4) + "\r\n\r\n" + GET)
                 val answer = socket.rest()
                 check(answer.startsWith("HTTP/1.1 $status ")) { "a head of $length, buffers of $size: $answer" }
@@ -84,6 +128,64 @@ private fun splitHeads() {
         }
         runBlocking { check(server.stop(5.seconds, 10.seconds)) }
     }
+}
+
+// What the Garden (scripts/garden.sh) found: one valid Host in HTTP/1.1 (RFC 9112, 3.2), a target of one of its four
+// forms (3.2), the later HTTP/1.x served as HTTP/1.1 (RFC 9110, 2.5), and the empty lines before a request line
+// ignored (RFC 9112, 2.2), also split from it.
+private fun requestLines() {
+    val server = Server(UringConfig(port = 0)) { it.serveHttp { _, response -> response.respond(200, null, OK) } }.started()
+    fun statuses(vararg pieces: String): String = Socket("127.0.0.1", server.port).use { socket ->
+        socket.soTimeout = 5000
+        socket.tcpNoDelay = true
+        for ((i, piece) in pieces.withIndex()) {
+            if (i > 0) Thread.sleep(50)
+            socket.send(piece)
+        }
+        socket.shutdownOutput()
+        Regex("HTTP/1.1 (\\d+)").findAll(socket.rest()).joinToString(" ") { it.groupValues[1] }
+    }
+    for ((pieces, expected) in listOf(
+        listOf("GET / HTTP/1.1\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.0\r\n\r\n") to "200",
+        listOf("GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.1\r\nHost:\r\n\r\n") to "200",
+        listOf("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n") to "200",
+        listOf("GET / HTTP/1.1\r\nHost: xn--bcher-kva.example:80\r\n\r\n") to "200",
+        listOf("GET / HTTP/1.1\r\nHost: a b\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.1\r\nHost: user@a\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.1\r\nHost: \u00e9\r\n\r\n") to "400",
+        listOf("GET /a?b=/c:d HTTP/1.1\r\nHost: a\r\n\r\n") to "200",
+        listOf("GET http://a/b HTTP/1.1\r\nHost: a\r\n\r\n") to "200",
+        listOf("GET coap+tcp.x-1:b HTTP/1.1\r\nHost: a\r\n\r\n") to "200",
+        listOf("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n") to "200",
+        listOf("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n") to "200",
+        listOf("CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: a\r\n\r\n") to "200",
+        listOf("GET 127.0.0.1:443 HTTP/1.1\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET :* HTTP/1.1\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET ! HTTP/1.1\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET a HTTP/1.1\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET a/b:c HTTP/1.1\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET *a HTTP/1.1\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.2\r\nHost: a\r\n\r\n" + GET) to "200 200",
+        listOf("GET / HTTP/1.9\r\n\r\n") to "400",
+        listOf("GET / HTTP/1.10\r\nHost: a\r\n\r\n") to "400",
+        listOf("GET / HTTP/2.0\r\nHost: a\r\n\r\n") to "400",
+        listOf("\r\n" + GET) to "200",
+        listOf("\r\n\r\n\r\n" + GET + "\r\n" + GET) to "200 200",
+        listOf(GET + "\r", "\n" + GET) to "200 200",
+        listOf("\r\n", "\r\n", GET) to "200",
+        listOf("\n" + GET) to "400",
+        listOf("\rGET / HTTP/1.1\r\n") to "400",
+        listOf("\r\n".repeat(4096) + GET) to "431",
+    )) {
+        val answer = statuses(*pieces.toTypedArray())
+        check(answer == expected) { "${pieces.joinToString("|").take(80)}: $answer, not $expected" }
+    }
+    runBlocking { check(server.stop(5.seconds, 10.seconds)) }
 }
 
 // Field lines of one name are one list (RFC 9110, 5.3), and `close` in it wins (RFC 9112, 9.3).
@@ -187,6 +289,6 @@ private fun connect(): Socket {
 }
 
 private fun Socket.send(text: String) = getOutputStream().write(text.encodeToByteArray())
-private fun Socket.rest(): String = String(getInputStream().readAllBytes())
+private fun Socket.rest(): String = String(getInputStream().readAllBytes()).dated()
 
 private fun Server.started() = runBlocking { start() }

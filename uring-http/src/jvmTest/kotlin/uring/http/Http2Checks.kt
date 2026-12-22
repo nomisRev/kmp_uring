@@ -1,0 +1,458 @@
+package uring.http
+
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.PrintStream
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import uring.NativeMemory
+import uring.Server
+import uring.UringConfig
+import uring.copyFromNative
+import uring.copyToNative
+
+private const val PORT = 18183
+private val PLAINTEXT = "/plaintext".encodeToByteArray()
+private val SLOW = "/slow".encodeToByteArray()
+private val FAST = "/fast".encodeToByteArray()
+private val LARGE = "/large".encodeToByteArray()
+private val FAIL = "/fail".encodeToByteArray()
+private val HANG = "/hang".encodeToByteArray()
+private val STUBBORN = "/stubborn".encodeToByteArray()
+private val TEXT = "text/plain".encodeToByteArray()
+private val HELLO = "Hello, World!".encodeToByteArray()
+private val BODY = ByteArray(200_000) { (it % 251).toByte() }
+
+private const val DATA = 0
+private const val HEADERS = 1
+private const val RST_STREAM = 3
+private const val SETTINGS = 4
+private const val PING = 6
+private const val GOAWAY = 7
+private const val WINDOW_UPDATE = 8
+private const val CONTINUATION = 9
+private const val END_STREAM = 1
+private const val END_HEADERS = 4
+
+// What h2spec does not cover: streams that run at once, a body that waits for the windows, failures, resets, stopping,
+// HEAD, and frames split anywhere. Run by scripts/check-uring.sh.
+fun main() {
+    hpack()
+    val hangCancelled = CountDownLatch(1)
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp { request, response ->
+            when {
+                request.pathEquals(PLAINTEXT) -> response.respond(200, TEXT, HELLO)
+                request.pathEquals(SLOW) -> {
+                    delay(500)
+                    response.respond(200, null, "slow".encodeToByteArray())
+                }
+                request.pathEquals(FAST) -> response.respond(200, null, "fast".encodeToByteArray())
+                request.pathEquals(LARGE) -> response.respond(200, null, BODY)
+                request.pathEquals(FAIL) -> error("a failing HTTP/2 handler")
+                request.pathEquals(STUBBORN) -> withContext(NonCancellable) { delay(400) }
+                request.pathEquals(HANG) -> try {
+                    awaitCancellation()
+                } finally {
+                    hangCancelled.countDown()
+                }
+                else -> response.respond(404, null, ByteArray(0))
+            }
+        }
+    }.started()
+    streamsRunAtOnce()
+    largeBodyWaitsForWindows()
+    handlerFailureResetsItsStream()
+    resetCancelsHandler(hangCancelled)
+    resetHandlersCount()
+    bodyIsRefused()
+    framesSplitAnywhere()
+    headHasNoContent()
+    manyStreams()
+    check(runBlocking { server.stop(5.seconds) })
+    stopEndsWithGoAway()
+    println("HTTP/2 checks passed")
+}
+
+// RFC 7541, Appendix C.3 and C.4: three requests whose blocks share the dynamic table, without and with Huffman.
+private fun hpack() {
+    for (blocks in listOf(
+        listOf(
+            "828684410f7777772e6578616d706c652e636f6d",
+            "828684be58086e6f2d6361636865",
+            "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565",
+        ),
+        listOf(
+            "828684418cf1e3c2e5f23a6ba0ab90f4ff",
+            "828684be5886a8eb10649cbf",
+            "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
+        ),
+    )) {
+        val decoder = HpackDecoder()
+        val expected = listOf(
+            ":method: GET, :scheme: http, :path: /, :authority: www.example.com" to 57,
+            ":method: GET, :scheme: http, :path: /, :authority: www.example.com, cache-control: no-cache" to 110,
+            ":method: GET, :scheme: https, :path: /index.html, :authority: www.example.com, custom-key: custom-value" to 164,
+        )
+        for ((block, fieldsAndSize) in blocks.zip(expected)) {
+            check(decode(decoder, block) == fieldsAndSize.first) { "$block: ${decode(HpackDecoder(), block)}" }
+            check(decoder.tableSize == fieldsAndSize.second)
+        }
+        // A size update empties the table, so what was its newest entry is gone.
+        check(decode(decoder, "20be") == null && decoder.tableSize == 0)
+    }
+    check(decode(HpackDecoder(), "bd") == "www-authenticate: ")
+    check(decode(HpackDecoder(), "01811f") == ":authority: a")
+    for (invalid in listOf(
+        "80", // index 0
+        "be", // beyond an empty dynamic table
+        "8220", // a size update after a field
+        "3fe21f", // a size update above SETTINGS_HEADER_TABLE_SIZE
+        "0184ffffffff", // EOS in a Huffman string
+        "01821fff", // more than 7 bits of padding
+        "018118", // padding that is not the start of EOS
+        "0185616263", // a string longer than the block
+    )) check(decode(HpackDecoder(), invalid) == null) { invalid }
+}
+
+private fun decode(decoder: HpackDecoder, hex: String): String? {
+    val bytes = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    val address = NativeMemory.allocate(4096)
+    val fields = HeaderList()
+    try {
+        copyToNative(bytes, 0, address, bytes.size)
+        if (!decoder.decode(address, bytes.size, fields)) return null
+        return (0 until fields.count).joinToString(", ") {
+            "${text(fields.base + fields.nameStart(it), fields.nameLength(it))}: " +
+                text(fields.base + fields.valueStart(it), fields.valueLength(it))
+        }
+    } finally {
+        fields.free()
+        NativeMemory.free(address, 4096)
+    }
+}
+
+private fun text(address: Long, length: Int) = ByteArray(length).also { copyFromNative(address, it, 0, length) }.decodeToString()
+
+// A handler that waits does not hold up the stream behind it.
+private fun streamsRunAtOnce() = H2().use { c ->
+    val start = System.nanoTime()
+    c.request(1, "/slow")
+    c.request(3, "/fast")
+    val done = c.responses(1, 3)
+    check(done.map { it.first } == listOf(3, 1)) { "completed in the order ${done.map { it.first }}" }
+    check(done[0].second.text == "fast" && done[1].second.text == "slow")
+    check(done[0].second.at - start < 400_000_000) { "the fast stream waited for the slow one" }
+}
+
+// The server sends what the windows allow, 64 KiB, and the rest after WINDOW_UPDATE frames.
+private fun largeBodyWaitsForWindows() = H2().use { c ->
+    c.request(1, "/large")
+    var received = 0
+    while (received < 65535) {
+        val f = c.next()
+        if (f.type == DATA) {
+            check(f.stream == 1 && f.payload.size <= 16384)
+            received += f.payload.size
+        }
+    }
+    check(received == 65535)
+    c.socket.soTimeout = 300
+    check(runCatching { c.next() }.exceptionOrNull() is SocketTimeoutException) { "data beyond the window" }
+    c.socket.soTimeout = 5000
+    c.windowUpdate(0, BODY.size)
+    c.windowUpdate(1, BODY.size)
+    val rest = c.responses(1).single().second
+    check(received + rest.body.size() == BODY.size)
+    check(rest.body.toByteArray().contentEquals(BODY.copyOfRange(received, BODY.size)))
+}
+
+// A handler that throws resets its stream only, and is reported like a failed connection.
+private fun handlerFailureResetsItsStream() = H2().use { c ->
+    val err = System.err
+    val captured = ByteArrayOutputStream()
+    System.setErr(PrintStream(captured, true))
+    try {
+        c.request(1, "/fail")
+        check(c.responses(1).single().second.reset == 2) // INTERNAL_ERROR
+    } finally {
+        System.setErr(err)
+    }
+    check(captured.toString().contains("a failing HTTP/2 handler")) { captured.toString() }
+    c.request(3, "/plaintext")
+    check(c.responses(3).single().second.text == "Hello, World!")
+}
+
+// RST_STREAM from the client cancels the stream's handler.
+private fun resetCancelsHandler(cancelled: CountDownLatch) = H2().use { c ->
+    c.request(1, "/hang")
+    Thread.sleep(100)
+    check(cancelled.count == 1L)
+    c.frame(RST_STREAM, 0, 1, int32(8)) // CANCEL
+    check(cancelled.await(2, TimeUnit.SECONDS)) { "the handler of a reset stream runs on" }
+    c.request(3, "/plaintext")
+    check(c.responses(3).single().second.status == 200)
+}
+
+// A handler that runs on after a reset holds its place among the 100 streams, so that resets cannot pile them up
+// (CVE-2023-44487). A stream above the limit is refused, and served once the handlers have ended.
+private fun resetHandlersCount() = H2().use { c ->
+    val batch = ByteArrayOutputStream()
+    for (i in 0 until 100) {
+        batch.write(frameBytes(HEADERS, END_STREAM or END_HEADERS, 2 * i + 1, requestBlock("GET", "/stubborn", emptyList())))
+        batch.write(frameBytes(RST_STREAM, 0, 2 * i + 1, int32(8)))
+    }
+    c.out.write(batch.toByteArray())
+    c.request(201, "/plaintext")
+    check(c.responses(201).single().second.reset == 7) // REFUSED_STREAM
+    Thread.sleep(600)
+    c.request(203, "/plaintext")
+    check(c.responses(203).single().second.text == "Hello, World!")
+}
+
+// As over HTTP/1.1, a request with a body is refused. What it took of the windows is given back.
+private fun bodyIsRefused() = H2().use { c ->
+    c.request(1, "/plaintext", method = "POST", end = false, extra = listOf("content-length" to "3"))
+    c.frame(DATA, END_STREAM, 1, "abc".encodeToByteArray())
+    var credit = 0
+    val response = c.responses(1) { if (it.type == WINDOW_UPDATE && it.stream == 0) credit += int32(it.payload) }.single()
+    check(response.second.status == 400 && credit == 3) { "${response.second.status}, $credit" }
+}
+
+// A frame split across reads, even its header, and a header block split across CONTINUATION frames.
+private fun framesSplitAnywhere() = H2(handshake = false).use { c ->
+    val bytes = ByteArrayOutputStream()
+    bytes.write(PREFACE)
+    bytes.write(frameBytes(SETTINGS, 0, 0, ByteArray(0)))
+    val block = requestBlock("GET", "/plaintext", emptyList())
+    bytes.write(frameBytes(HEADERS, END_STREAM, 1, block.copyOfRange(0, 5)))
+    bytes.write(frameBytes(CONTINUATION, 0, 1, block.copyOfRange(5, 9)))
+    bytes.write(frameBytes(CONTINUATION, END_HEADERS, 1, block.copyOfRange(9, block.size)))
+    for (b in bytes.toByteArray()) {
+        c.out.write(b.toInt())
+        c.out.flush()
+        Thread.sleep(1)
+    }
+    check(c.responses(1).single().second.text == "Hello, World!")
+    // The first byte of the preface could start an HTTP/1.1 request as well.
+    Socket("127.0.0.1", PORT).use { s ->
+        s.soTimeout = 5000
+        s.tcpNoDelay = true
+        s.getOutputStream().write("P".toByteArray())
+        Thread.sleep(50)
+        s.getOutputStream().write("UT /plaintext HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".toByteArray())
+        val text = String(s.getInputStream().readAllBytes())
+        check(text.startsWith("HTTP/1.1 200 OK\r\nDate: ") && text.endsWith("Hello, World!")) { text }
+    }
+}
+
+// HEAD is answered with the length of the content, but without it: on HTTP/2, and on HTTP/1.1 where the next
+// response on the connection depends on it.
+private fun headHasNoContent() {
+    H2().use { c ->
+        c.request(1, "/plaintext", method = "HEAD")
+        val (_, response) = c.responses(1).single()
+        check(response.status == 200 && response.headers["content-length"] == "13" && response.body.size() == 0)
+        check("Date: ${response.headers["date"]}\r\n".dated() == DATE) { response.headers }
+    }
+    Socket("127.0.0.1", PORT).use { s ->
+        s.soTimeout = 5000
+        s.getOutputStream().write("HEAD /plaintext HTTP/1.1\r\nHost: a\r\n\r\nGET /plaintext HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".toByteArray())
+        val text = String(s.getInputStream().readAllBytes()).dated()
+        val expected = "HTTP/1.1 200 OK\r\n${DATE}Content-Type: text/plain\r\nContent-Length: 13\r\n\r\n" +
+            "HTTP/1.1 200 OK\r\n${DATE}Content-Type: text/plain\r\nConnection: close\r\nContent-Length: 13\r\n\r\nHello, World!"
+        check(text == expected) { text }
+    }
+}
+
+// One connection serves stream after stream, and 50 that arrive in one write.
+private fun manyStreams() = H2().use { c ->
+    for (i in 0 until 1000) {
+        val id = 2 * i + 1
+        c.request(id, "/plaintext")
+        check(c.responses(id).single().second.text == "Hello, World!")
+    }
+    val ids = (0 until 50).map { 2001 + 2 * it }
+    val batch = ByteArrayOutputStream()
+    for (id in ids) batch.write(frameBytes(HEADERS, END_STREAM or END_HEADERS, id, requestBlock("GET", "/plaintext", emptyList())))
+    c.out.write(batch.toByteArray())
+    c.out.flush()
+    check(c.responses(*ids.toIntArray()).all { it.second.text == "Hello, World!" })
+}
+
+// Stopping: a GOAWAY names the last stream, which is still answered; a stream after it is not. An idle connection
+// ends at once.
+private fun stopEndsWithGoAway() {
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp { request, response ->
+            if (request.pathEquals(SLOW)) delay(500)
+            response.respond(200, null, "ok".encodeToByteArray())
+        }
+    }.started()
+    H2().use { idle ->
+        H2().use { c ->
+            c.request(1, "/slow")
+            Thread.sleep(100)
+            var stopped = false
+            val stopper = thread { stopped = runBlocking { server.stop(5.seconds) } }
+            val goAway = c.next()
+            check(goAway.type == GOAWAY && int32(goAway.payload) == 1 && int32(goAway.payload, 4) == 0)
+            c.request(3, "/plaintext")
+            check(c.responses(1).single().second.text == "ok")
+            // Nothing more than the PING by which the server learns of the end, and then the end itself.
+            while (true) {
+                val f = c.nextOrNull() ?: break
+                check(f.type == PING) { "frame ${f.type} on stream ${f.stream}" }
+            }
+            stopper.join()
+            check(stopped)
+        }
+        val goAway = idle.next()
+        check(goAway.type == GOAWAY && int32(goAway.payload) == 0)
+        check(idle.nextOrNull() == null)
+    }
+}
+
+// --- A client ---------------------------------------------------------------------------------------------------
+
+private val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".encodeToByteArray()
+
+private class Frame(val type: Int, val flags: Int, val stream: Int, val payload: ByteArray)
+
+private class Response {
+    var status = 0
+    val headers = HashMap<String, String>()
+    val body = ByteArrayOutputStream()
+    var reset = -1
+    var at = 0L
+    val text get() = body.toString()
+}
+
+private class H2(handshake: Boolean = true) : AutoCloseable {
+    val socket = Socket("127.0.0.1", PORT).apply {
+        soTimeout = 5000
+        tcpNoDelay = true
+    }
+    val out = socket.getOutputStream()
+    private val input = DataInputStream(socket.getInputStream())
+    private val decoder = HpackDecoder()
+    private val fields = HeaderList()
+    private val scratch = NativeMemory.allocate(65536)
+
+    init {
+        if (handshake) {
+            out.write(PREFACE)
+            frame(SETTINGS, 0, 0, ByteArray(0))
+        }
+    }
+
+    fun frame(type: Int, flags: Int, stream: Int, payload: ByteArray) {
+        out.write(frameBytes(type, flags, stream, payload))
+        out.flush()
+    }
+
+    fun request(id: Int, path: String, method: String = "GET", end: Boolean = true, extra: List<Pair<String, String>> = emptyList()) =
+        frame(HEADERS, END_HEADERS or (if (end) END_STREAM else 0), id, requestBlock(method, path, extra))
+
+    fun windowUpdate(id: Int, increment: Int) = frame(WINDOW_UPDATE, 0, id, int32(increment))
+
+    // The next frame that is not about the connection's own settings, or null at the end. A PING is answered.
+    fun nextOrNull(): Frame? {
+        while (true) {
+            val header = ByteArray(9)
+            try {
+                input.readFully(header)
+            } catch (_: java.io.EOFException) {
+                return null
+            }
+            val length = ((header[0].toInt() and 0xFF) shl 16) or ((header[1].toInt() and 0xFF) shl 8) or (header[2].toInt() and 0xFF)
+            val payload = ByteArray(length).also { input.readFully(it) }
+            val f = Frame(header[3].toInt(), header[4].toInt() and 0xFF, int32(header, 5) and 0x7FFFFFFF, payload)
+            when {
+                f.type == SETTINGS && f.flags == 0 -> frame(SETTINGS, 1, 0, ByteArray(0))
+                f.type == SETTINGS -> {}
+                f.type == PING && f.flags == 0 -> {
+                    frame(PING, 1, 0, f.payload)
+                    return f
+                }
+                else -> return f
+            }
+        }
+    }
+
+    fun next(): Frame = nextOrNull() ?: error("the connection ended")
+
+    // Reads until each of [ids] has ended: the streams in the order they did.
+    fun responses(vararg ids: Int, other: (Frame) -> Unit = {}): List<Pair<Int, Response>> {
+        val open = ids.associateWith { Response() }
+        val done = ArrayList<Pair<Int, Response>>()
+        while (done.size < ids.size) {
+            val f = next()
+            val r = open[f.stream]
+            if (r == null) {
+                other(f)
+                continue
+            }
+            when (f.type) {
+                HEADERS -> headers(f.payload, r)
+                DATA -> r.body.write(f.payload)
+                RST_STREAM -> r.reset = int32(f.payload)
+                else -> other(f)
+            }
+            if (f.type == RST_STREAM || f.flags and END_STREAM != 0 && (f.type == HEADERS || f.type == DATA)) {
+                r.at = System.nanoTime()
+                done.add(f.stream to r)
+            }
+        }
+        return done
+    }
+
+    private fun headers(block: ByteArray, r: Response) {
+        copyToNative(block, 0, scratch, block.size)
+        check(decoder.decode(scratch, block.size, fields))
+        for (i in 0 until fields.count) {
+            val name = text(fields.base + fields.nameStart(i), fields.nameLength(i))
+            val value = text(fields.base + fields.valueStart(i), fields.valueLength(i))
+            if (name == ":status") r.status = value.toInt() else r.headers[name] = value
+        }
+    }
+
+    override fun close() {
+        socket.close()
+        fields.free()
+        NativeMemory.free(scratch, 65536)
+    }
+}
+
+// Fields as literals without indexing, with new names, and not Huffman-coded (RFC 7541, 6.2.2).
+private fun requestBlock(method: String, path: String, extra: List<Pair<String, String>>): ByteArray {
+    val block = ByteArrayOutputStream()
+    for ((name, value) in listOf(":method" to method, ":scheme" to "http", ":path" to path, ":authority" to "a") + extra) {
+        block.write(0)
+        block.write(name.length)
+        block.write(name.toByteArray())
+        block.write(value.length)
+        block.write(value.toByteArray())
+    }
+    return block.toByteArray()
+}
+
+private fun frameBytes(type: Int, flags: Int, stream: Int, payload: ByteArray): ByteArray =
+    byteArrayOf((payload.size ushr 16).toByte(), (payload.size ushr 8).toByte(), payload.size.toByte(), type.toByte(), flags.toByte()) +
+        int32(stream) + payload
+
+private fun int32(value: Int) = byteArrayOf((value ushr 24).toByte(), (value ushr 16).toByte(), (value ushr 8).toByte(), value.toByte())
+
+private fun int32(bytes: ByteArray, at: Int = 0) = ((bytes[at].toInt() and 0xFF) shl 24) or ((bytes[at + 1].toInt() and 0xFF) shl 16) or
+    ((bytes[at + 2].toInt() and 0xFF) shl 8) or (bytes[at + 3].toInt() and 0xFF)
+
+private fun Server.started(): Server = also { runBlocking { start() } }

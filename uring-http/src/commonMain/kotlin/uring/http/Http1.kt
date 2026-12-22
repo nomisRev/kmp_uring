@@ -13,10 +13,21 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
     /** The connection closes after this response, which says so (RFC 9112, 9.6). */
     @PublishedApi internal var last = false
 
-    /** Writes the whole response: status line, Content-Type when given, Content-Length and [body]. */
+    /** The request was HEAD: the response has no content, only its Content-Length (RFC 9110, 9.3.2). */
+    @PublishedApi internal var head = false
+
+    /** The HTTP/2 stream this responds on, or null on HTTP/1.1. */
+    internal var stream: Http2Stream? = null
+
+    /**
+     * Writes the whole response: status line, Date, Content-Type when given, Content-Length and [body]. On HTTP/2 the
+     * response is the stream's only one, and the windows of flow control may let [body] out later: it is copied then.
+     */
     fun respond(status: Int, contentType: ByteArray?, body: ByteArray) {
+        stream?.let { return it.owner.respond(it, status, contentType, body) }
         if (connection.isClosing) last = true
         val line = statusLine(status)
+        val date = httpDate()
         var digits = 1
         var v = body.size
         while (v >= 10) { v /= 10; digits++ }
@@ -24,10 +35,15 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
         // Reserve once for the whole response. Sum in Long before writing through raw addresses.
         val typeLength = if (contentType == null) 0L else CONTENT_TYPE.size.toLong() + contentType.size + CRLF.size
         val closeLength = if (last) CONNECTION_CLOSE.size else 0
-        val length = line.size + typeLength + closeLength + CONTENT_LENGTH.size + digits + CRLFCRLF.size + body.size
+        val content = if (head) 0 else body.size
+        val length = line.size + DATE.size + date.size + CRLF.size + typeLength + closeLength + CONTENT_LENGTH.size + digits +
+            CRLFCRLF.size + content
         require(length <= Int.MAX_VALUE)
         var at = connection.reserve(length.toInt())
         at = copy(line, at)
+        at = copy(DATE, at)
+        at = copy(date, at)
+        at = copy(CRLF, at)
         if (contentType != null) {
             at = copy(CONTENT_TYPE, at)
             at = copy(contentType, at)
@@ -41,7 +57,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
             v /= 10
         }
         at = copy(CRLFCRLF, at + digits)
-        if (body.isNotEmpty()) copyToNative(body, 0, at, body.size)
+        if (content > 0) copyToNative(body, 0, at, content)
         connection.commit(length.toInt())
         written = true
     }
@@ -52,6 +68,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
     }
 
     private companion object {
+        val DATE = "Date: ".encodeToByteArray()
         val CONTENT_TYPE = "Content-Type: ".encodeToByteArray()
         val CONNECTION_CLOSE = "Connection: close\r\n".encodeToByteArray()
         val CONTENT_LENGTH = "Content-Length: ".encodeToByteArray()
@@ -73,13 +90,19 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
 }
 
 @PublishedApi internal const val MAX_HEAD = 8192
+@PublishedApi internal val HEAD_METHOD = "HEAD".encodeToByteArray()
 @PublishedApi internal const val FLUSH_AT = 64 * 1024
 @PublishedApi internal val BAD_REQUEST_RESPONSE = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
 @PublishedApi internal val TOO_LARGE_RESPONSE =
     "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray()
 
+/** The protocols for [uring.TlsConfig.applicationProtocols] of a server that runs [serveHttp]: HTTP/2 first. */
+val HTTP_APPLICATION_PROTOCOLS: List<String> = listOf("h2", "http/1.1")
+
 /**
- * Serves HTTP/1.1 on this connection until the peer closes or a request ends it.
+ * Serves HTTP/1.1 on this connection until the peer closes or a request ends it, or HTTP/2 ([serveHttp2]). The handler
+ * is the same. Over TLS, ALPN chooses: HTTP/2 when it agreed on `h2` (RFC 9113, 3.2), see [HTTP_APPLICATION_PROTOCOLS].
+ * Without TLS, HTTP/2 is for a client that starts with its preface, knowing the server speaks it (RFC 9113, 3.3).
  *
  * A head is parsed where it lies in the provided buffer, and that buffer goes back to the kernel once every head in
  * it is answered. Only a head split across receives is copied, into a carry buffer, to be parsed whole. Pipelined
@@ -88,11 +111,26 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
  * after it. One that has arrived behind a response without it is still answered (RFC 9112, 9.6).
  */
 suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpRequest, HttpResponse) -> Unit) {
+    if (applicationProtocol == "h2") return serveHttp2(0) { request, response -> handler(request, response) }
     val request = HttpRequest()
     val response = HttpResponse(this)
     var carry = 0L
     var carryLength = 0
+    // The preface may come in more than one chunk, and its first byte could start an HTTP/1.1 request too.
+    var preface = 0
+    while (!isTls && receive(stopOnShutdown = true)) {
+        val n = prefaceMatched(chunkAddress, chunkLength, preface)
+        if (n < 0) break
+        if (preface + n == PREFACE_LENGTH) return serveHttp2(preface) { request, response -> handler(request, response) }
+        preface += n
+        release()
+    }
     try {
+        if (preface > 0) {
+            carry = NativeMemory.allocate(MAX_HEAD.toLong())
+            copyPreface(carry, preface)
+            carryLength = preface
+        }
         requests@ while (receive(stopOnShutdown = true)) {
             val address = chunkAddress
             val length = chunkLength
@@ -113,7 +151,8 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
                     position = n - carryLength
                     carryLength = 0
                 } else {
-                    n = parseHead(address + position, length - position, request)
+                    // At most a head's limit, which a receive buffer may hold more than.
+                    n = parseHead(address + position, minOf(length - position, MAX_HEAD), request)
                     if (n == HEAD_INCOMPLETE) break
                     position += n
                 }
@@ -121,6 +160,7 @@ suspend inline fun TcpConnection.serveHttp(crossinline handler: suspend (HttpReq
                 if (request.hasBody) return refuse(BAD_REQUEST_RESPONSE)
                 response.written = false
                 response.last = !request.keepAlive
+                response.head = request.methodIs(HEAD_METHOD)
                 handler(request, response)
                 if (!response.written) response.respond(500, null, EMPTY)
                 if (response.last) break@requests

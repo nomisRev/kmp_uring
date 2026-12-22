@@ -20,6 +20,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.handleCoroutineException
 import kotlinx.coroutines.launch
 
 /**
@@ -44,7 +45,16 @@ class Proactor internal constructor(
     internal lateinit var buffers: BufferRing
     private var listener = -1
     private var wakeFd = -1
-    private var wakeBuffer = 0L
+
+    // A reference to the server's TLS context, given back when the loop ends.
+    private var tls: TlsContext? = null
+    private val tlsHandler: suspend (TcpConnection) -> Unit = { it.serveTls(tls!!, handler) }
+
+    // One page for what the kernel reads or writes on the side: the eventfd's read (0) and write (8) values, the
+    // timespec of an accept retry (16) and the result of an ioctl (32). OpenSSL writes the ALPN choice at 48.
+    private var scratch = 0L
+    private var wakeValue = 0L
+    private var acceptRetry = 0L
 
     private val onThread: Boolean get() = currentProactor === this
 
@@ -76,7 +86,6 @@ class Proactor internal constructor(
     private var accepting = false
     private var active = 0
     private val waking = AtomicBoolean(false)
-    private var wakeValue = 0L
 
     /** Completes when the thread has given back everything it had; [failure] is what ended it early. */
     internal val stopped = Job()
@@ -87,8 +96,9 @@ class Proactor internal constructor(
     internal val ready = Job()
 
     /** Serves the connections of [listener], which is this proactor's to close from here on. */
-    internal fun start(listener: Int, stopAll: () -> Unit) {
+    internal fun start(listener: Int, tls: TlsContext?, stopAll: () -> Unit) {
         this.listener = listener
+        this.tls = tls
         try {
             startThread("uring-$index") {
                 try {
@@ -102,6 +112,8 @@ class Proactor internal constructor(
             }
         } catch (cause: Throwable) {
             Linux.close(listener)
+            this.tls = null
+            tls?.release()
             failure = cause
             neverRuns()
             stopAll()
@@ -127,9 +139,11 @@ class Proactor internal constructor(
             ring = Ring(config.ringEntries)
             buffers = BufferRing(ring, group = 0, count = config.recvBuffers, size = config.recvBufferSize)
             timespecs = Linux.allocate(MAX_TIMERS * 16L)
-            wakeBuffer = Linux.allocate(4096)
-            wakeValue = wakeBuffer + 8
+            scratch = Linux.allocate(4096)
+            wakeValue = scratch + 8
             putLong(wakeValue, 1)
+            acceptRetry = scratch + 16
+            putLong(acceptRetry + 8, ACCEPT_RETRY_MILLIS * 1_000_000)
             wakeFd = Linux.check(syscall6(Linux.SYS_EVENTFD2, 0, Linux.SOCK_CLOEXEC), "eventfd").toInt()
             armAccept()
             armWake()
@@ -149,7 +163,9 @@ class Proactor internal constructor(
             // A fatal enter failure can leave outstanding kernel references.
             if (active == 0 && ::buffers.isInitialized) buffers.close()
             if (timespecs != 0L) Linux.free(timespecs, MAX_TIMERS * 16L)
-            if (!wakeArmed && wakeBuffer != 0L) Linux.free(wakeBuffer, 4096)
+            if (!wakeArmed && scratch != 0L) Linux.free(scratch, 4096)
+            tls?.release()
+            tls = null
         }
     }
 
@@ -218,11 +234,11 @@ class Proactor internal constructor(
             }
             // Run what is queued now; what those tasks queue waits for the next turn, after the ring.
             var n = tasks.size
-            while (n-- > 0) tasks.removeFirst().run()
+            while (n-- > 0) runTask(tasks.removeFirst())
             takeRemote()
             buffers.publish()
             if (starved.isNotEmpty() && buffers.available > 0) {
-                for (c in starved) if (!c.done || c.lingering) armRecv(c)
+                for (c in starved) if (!c.recvArmed && !c.paused && (!c.done || c.lingering)) armRecv(c)
                 starved.clear()
             }
             // What is still queued belongs to detached coroutines. They can queue for ever, so nothing waits for them.
@@ -247,6 +263,17 @@ class Proactor internal constructor(
             ring.enter(if (tasks.isEmpty()) 1 else 0)
             sleeping.store(false)
             ring.drain(::complete)
+        }
+    }
+
+    // The proactor's own task fails it. Any other one is the application's: as on Dispatchers.Default, its failure is
+    // reported and the ring serves on.
+    private fun runTask(task: Runnable) {
+        if (task is OwnTask) return task.run()
+        try {
+            task.run()
+        } catch (failure: Throwable) {
+            handleCoroutineException(scope.coroutineContext, failure)
         }
     }
 
@@ -313,7 +340,7 @@ class Proactor internal constructor(
     private fun armWake() {
         val sqe = ring.prepare(Uring.OP_READ, wakeFd, userData(KIND_WAKE, 0, 0))
         wakeArmed = true
-        putLong(sqe + 16, wakeBuffer)
+        putLong(sqe + 16, scratch)
         putInt(sqe + 24, 8)
     }
 
@@ -407,12 +434,34 @@ class Proactor internal constructor(
         accepting = true
     }
 
+    // A failed accept is tried again later. Not with delay: the retry may not depend on a free slot of the timer table.
+    private fun retryAccept() {
+        val sqe = ring.prepare(Uring.OP_TIMEOUT, -1, userData(KIND_ACCEPT_RETRY, 0, 0))
+        putLong(sqe + 16, acceptRetry)
+        putInt(sqe + 24, 1)
+    }
+
     internal fun armRecv(c: TcpConnection) {
         val sqe = ring.prepare(Uring.OP_RECV, c.fd, userData(KIND_RECV, c.slot, c.generation))
         putShort(sqe + 2, Uring.RECV_MULTISHOT)
         putByte(sqe + 1, Uring.SQE_BUFFER_SELECT)
         putShort(sqe + 40, buffers.group.toShort())
         c.recvArmed = true
+    }
+
+    internal val recvBuffersPerConnection: Int get() = config.recvBuffersPerConnection
+
+    /** [c] holds as many chunks as a connection may: its receive stops until [TcpConnection.release] resumes it. */
+    private fun pauseRecv(c: TcpConnection) {
+        c.paused = true
+        val cancel = ring.prepare(Uring.OP_ASYNC_CANCEL, -1, userData(KIND_IGNORE, 0, 0))
+        putLong(cancel + 16, userData(KIND_RECV, c.slot, c.generation))
+    }
+
+    /** The bytes of output that the peer has not acknowledged yet. */
+    internal fun unacknowledged(fd: Int): Int {
+        val rc = syscall6(Linux.SYS_IOCTL, fd.toLong(), Linux.SIOCOUTQ, scratch + 32)
+        return if (rc < 0) 0 else getInt(scratch + 32)
     }
 
     internal fun send(c: TcpConnection, address: Long, length: Int) {
@@ -431,13 +480,16 @@ class Proactor internal constructor(
 
     internal val writeBufferSize: Int get() = config.writeBufferSize
 
+    /** 16 bytes for OpenSSL's out-parameters. */
+    internal val tlsScratch: Long get() = scratch + 48
+
     private fun accepted(fd: Int) {
         val slot = freeSlots.removeFirstOrNull() ?: connections.size.also { connections.add(null) }
         val c = TcpConnection(this, fd, slot, ++connectionGeneration and 0x7FFFFFFF, scope.coroutineContext)
         connections[slot] = c
         active++
         armRecv(c)
-        c.job.start(CoroutineStart.UNDISPATCHED, c, handler)
+        c.job.start(CoroutineStart.UNDISPATCHED, c, if (tls == null) handler else tlsHandler)
     }
 
     private var connectionGeneration = 0
@@ -452,24 +504,36 @@ class Proactor internal constructor(
     internal fun finished(c: TcpConnection, linger: Boolean) {
         if (linger && shutdown != CANCELLING && (freeTimers.isNotEmpty() || timers.size < MAX_TIMERS)) {
             c.lingering = true
-            c.lingerGeneration = ++timerGeneration
-            c.lingerTimer = addTimer(LINGER_MILLIS, Timer(null, OwnTask { endLinger(c) }, null, c.lingerGeneration))
+            c.timerGeneration = ++timerGeneration
+            c.timer = addTimer(LINGER_MILLIS, Timer(null, OwnTask { endLinger(c) }, null, c.timerGeneration))
             c.shutdownOutput()
+            // Its receive was paused, or found no buffer. Input is dropped from here on, so it can take one again.
+            if (!c.recvArmed) armRecv(c)
         } else if (c.recvArmed || c.sending) c.abort()
         else release(c)
     }
 
+    /** [c]'s handshake ends after [millis]; false when no timer is free. */
+    internal fun startHandshakeTimer(c: TcpConnection, millis: Long): Boolean {
+        if (freeTimers.isEmpty() && timers.size >= MAX_TIMERS) return false
+        c.timerGeneration = ++timerGeneration
+        c.timer = addTimer(millis, Timer(null, OwnTask { c.handshakeExpired() }, null, c.timerGeneration))
+        return true
+    }
+
+    internal fun cancelConnectionTimer(c: TcpConnection) = cancelTimer(c.timer, c.timerGeneration)
+
     private fun endLinger(c: TcpConnection) {
         if (!c.lingering) return
         c.lingering = false
-        cancelTimer(c.lingerTimer, c.lingerGeneration)
+        cancelTimer(c.timer, c.timerGeneration)
         if (c.recvArmed) c.abort() else release(c)
     }
 
     private fun release(c: TcpConnection) {
         if (c.lingering) {
             c.lingering = false
-            cancelTimer(c.lingerTimer, c.lingerGeneration)
+            cancelTimer(c.timer, c.timerGeneration)
         }
         active--
         c.releaseBuffers()
@@ -489,11 +553,7 @@ class Proactor internal constructor(
                     if (closing) Linux.close(res) else accepted(res)
                 }
                 if (!accepting && !closing) {
-                    if (res >= 0) armAccept()
-                    else scope.launch {
-                        delay(10.milliseconds)
-                        armAccept()
-                    }
+                    if (res >= 0) armAccept() else retryAccept()
                 }
             }
             KIND_RECV -> {
@@ -514,11 +574,12 @@ class Proactor internal constructor(
                 if (res > 0 && !c.done) {
                     check(selected && res <= buffers.size)
                     c.received(id, res)
+                    if (more && !c.paused && c.queued >= config.recvBuffersPerConnection) pauseRecv(c)
                 }
-                // A successful CQE without MORE ends the operation, not the stream.
+                // A successful CQE without MORE ends the operation, not the stream, and so does the cancel of a pause.
                 if (!more) when {
                     res == -Linux.ENOBUFS -> starved.add(c)
-                    res > 0 || res == -Linux.EAGAIN || res == -Linux.EINTR -> armRecv(c)
+                    res > 0 || res == -Linux.EAGAIN || res == -Linux.EINTR || res == -Linux.ECANCELED -> if (!c.paused) armRecv(c)
                     c.lingering -> release(c)
                     else -> c.endOfInput(res)
                 }
@@ -529,6 +590,7 @@ class Proactor internal constructor(
                 if (c.done && !c.recvArmed && !c.sending) release(c)
             }
             KIND_TIMER -> timerFired(slot, generation, res)
+            KIND_ACCEPT_RETRY -> armAccept()
             KIND_WAKE -> {
                 check(res == 8) { "eventfd read failed: $res" }
                 armWake()
@@ -556,8 +618,10 @@ class Proactor internal constructor(
         const val KIND_TIMER = 4
         const val KIND_WAKE = 5
         const val KIND_IGNORE = 6
+        const val KIND_ACCEPT_RETRY = 7
         const val MAX_TIMERS = 65536
         const val LINGER_MILLIS = 2000L
+        const val ACCEPT_RETRY_MILLIS = 10L
 
         fun userData(kind: Int, slot: Int, generation: Int): Long =
             (kind.toLong() shl 56) or ((slot.toLong() and 0xFFFFFF) shl 32) or (generation.toLong() and 0xFFFFFFFFL)

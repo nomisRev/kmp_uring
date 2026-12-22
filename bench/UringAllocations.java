@@ -2,7 +2,6 @@ import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
 import java.net.ConnectException;
 import java.net.Socket;
-import java.util.Arrays;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
@@ -11,8 +10,11 @@ class UringAllocations {
     private static final int REQUESTS = 25_000;
     private static final byte[] REQUEST =
         "GET /plaintext HTTP/1.1\r\nHost: local\r\n\r\n".getBytes(US_ASCII);
+    // The 25 bytes of the Date's value up to " GMT" vary.
     private static final byte[] EXPECTED =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, World!".getBytes(US_ASCII);
+        "HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\nHello, World!"
+            .getBytes(US_ASCII);
+    private static final int DATE = 23;
 
     public static void main(String[] args) {
         try {
@@ -46,14 +48,22 @@ class UringAllocations {
                     var socket = reconnect ? fresh : persistent;
                     socket.getOutputStream().write(request);
                     var in = socket.getInputStream();
-                    if (in.readNBytes(response, 0, response.length) != response.length || !Arrays.equals(response, expected))
-                        throw new AssertionError("Unexpected response");
+                    if (in.readNBytes(response, 0, response.length) != response.length || !matches(response, expected))
+                        throw new AssertionError("Unexpected response: " + new String(response, US_ASCII));
                 }
             }
             long bytes = mx.getThreadAllocatedBytes(id) - start;
             System.out.printf("%s %s %.2f B/request%n", label, round == 0 ? "warm-up" : "round " + round,
                 (double) bytes / (depth * batches));
         }
+    }
+
+    private static boolean matches(byte[] response, byte[] expected) {
+        for (int i = 0; i < expected.length; i++) {
+            int at = i % EXPECTED.length;
+            if (response[i] != expected[i] && (at < DATE || at >= DATE + 25)) return false;
+        }
+        return true;
     }
 
     private static Socket connect() throws Exception {

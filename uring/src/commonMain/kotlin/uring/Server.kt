@@ -15,6 +15,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * How a [Server] runs: [threads] proactors, each with one ring, one listener and its own receive buffers. All listen on
  * [port], or on one free port when it is 0: [Server.port] says which.
+ *
+ * A connection holds at most [recvBuffersPerConnection] of its ring's [recvBuffers]: its receive pauses there, and
+ * resumes once the handler has released half of them. What the kernel receives for it before the pause takes is copied
+ * out of the pool, and its buffers go back at once. So one peer cannot take them all, though that many connections
+ * whose handlers do not read still can.
+ *
+ * With [tls] every connection is TLS: its handler starts once the handshake is done. Serve cleartext on another port
+ * with a second server.
  */
 class UringConfig(
   val port: Int = 8080,
@@ -23,13 +31,16 @@ class UringConfig(
   val ringEntries: Int = 4096,
   val recvBuffers: Int = 4096,
   val recvBufferSize: Int = 8192,
+  val recvBuffersPerConnection: Int = minOf(16, recvBuffers),
   val writeBufferSize: Int = 16 * 1024,
   val backlog: Int = 4096,
+  val tls: TlsConfig? = null,
 ) {
   init {
     require(port in 0..65535 && threads > 0 && backlog > 0)
     require(ringEntries in 2..16384) // CQ is four times as large, capped at 65536
     require(recvBuffers in 1..32768 && recvBuffers and (recvBuffers - 1) == 0)
+    require(recvBuffersPerConnection in 1..recvBuffers)
     require(recvBufferSize > 0 && writeBufferSize > 0)
   }
 }
@@ -119,18 +130,28 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
 
     /**
      * Returns when the server listens and every ring takes connections. Throws when the port stays taken for a second, a
-     * [PortTakenException], or when a ring cannot be set up. When it throws, or its caller is cancelled, nothing is
-     * left running.
+     * [PortTakenException], when a ring cannot be set up, or when [UringConfig.tls] cannot be loaded. When it throws, or
+     * its caller is cancelled, nothing is left running.
      */
     suspend fun start(): Server = apply {
         check(started.compareAndSet(false, true)) { "a server starts once" }
+        var tls: TlsContext? = null
         try {
+            // Before the port: a certificate that does not load leaves nothing to undo.
+            tls = config.tls?.let { TlsContext.create(it) }
             val listeners = listen()
-            port = Linux.portOf(listeners[0])
-            proactors.forEachIndexed { i, proactor -> proactor.start(listeners[i], ::cancel) }
+            port = try {
+                Linux.portOf(listeners[0])
+            } catch (failure: Throwable) {
+                listeners.forEach { Linux.close(it) }
+                throw failure
+            }
+            proactors.forEachIndexed { i, proactor -> proactor.start(listeners[i], tls?.retain(), ::cancel) }
         } catch (failure: Throwable) {
             proactors.forEach { it.neverRuns() }
             throw failure
+        } finally {
+            tls?.release()
         }
         try {
             proactors.map { it.ready }.joinAll()
@@ -163,7 +184,7 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
      */
     suspend fun join() {
         check(started.load()) { "the server was not started" }
-        check(currentProactor == null) { "a handler cannot wait for its own server to stop" }
+        check(!onOwnRing) { "a handler cannot wait for its own server to stop" }
         awaitStopped()
         throwFailure()
     }
@@ -179,11 +200,11 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
      *
      * Cancelling the caller during the grace period cancels the handlers at once, and so does a second [stop] with none.
      * With `gracePeriod = Duration.INFINITE` the handlers have all the time they need. Call it outside the handlers: it
-     * waits for them.
+     * waits for them. A handler of another server can call it.
      */
     suspend fun stop(gracePeriod: Duration = 5.seconds, timeout: Duration = gracePeriod + 5.seconds): Boolean {
         require(gracePeriod >= Duration.ZERO && timeout >= gracePeriod) { "0 <= gracePeriod <= timeout" }
-        check(currentProactor == null) { "a handler cannot wait for its own server to stop" }
+        check(!onOwnRing) { "a handler cannot wait for its own server to stop" }
         // Never started, and now it cannot be.
         if (started.compareAndSet(false, true)) proactors.forEach { it.neverRuns() }
         val begin = TimeSource.Monotonic.markNow()
@@ -200,6 +221,9 @@ class Server(private val config: UringConfig, handler: suspend (TcpConnection) -
     }
 
     private suspend fun awaitStopped() = proactors.map { it.stopped }.joinAll()
+
+    // A handler of another server may wait for this one.
+    private val onOwnRing: Boolean get() = currentProactor.let { current -> proactors.any { it === current } }
 
     private fun throwFailure() {
         proactors.firstNotNullOfOrNull { it.failure }?.let { throw it }
