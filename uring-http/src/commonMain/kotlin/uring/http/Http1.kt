@@ -33,8 +33,9 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
     private var reservedLength = 0
 
     /**
-     * Writes the whole response: status line, Date, Content-Type when given, [headers], Content-Length and [body]. A
-     * 204 (No Content) or 304 (Not Modified) response has no content, and no Content-Length (RFC 9110, 8.6). On HTTP/2
+     * Writes the whole response: status line, Date, Content-Type when given, [headers], Content-Length and [body]. The
+     * [contentType] is a field value, as [HttpFields] checks one: no CR, LF or NUL. A 204 (No Content) or 304 (Not
+     * Modified) response has no content, and no Content-Length (RFC 9110, 8.6). On HTTP/2
      * the response is the stream's only one, and the windows of flow control may let [body] out later: it is copied
      * then.
      */
@@ -42,6 +43,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
         require(status in 200..999) { "A final status: $status" }
         val noContent = status == 204 || status == 304
         require(!noContent || body.isEmpty()) { "A $status response has no content" }
+        require(contentType == null || fieldValueValid(contentType)) { "A Content-Type of visible characters, spaces and tabs inside" }
         stream?.let { return it.owner.respond(it, status, contentType, body, headers) }
         check(!written) { "A response was already written" }
         if (connection.isClosing || input?.keepsConnection() == false) last = true
@@ -53,11 +55,11 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
     }
 
     /**
-     * Streams the response: its head, with Content-Type when given and [headers], then what [block] writes to the
-     * body, as it writes it. Each [ResponseBody.write] waits while the client's window (HTTP/2) or the connection's
-     * output (HTTP/1.1) is full. With a [contentLength] the body is that long; it must be. Without, HTTP/1.1 sends it
-     * in chunks (RFC 9112, 7.1), and to an HTTP/1.0 client until the connection closes. A HEAD request gets the head
-     * only, and a 204 or 304 response has no content.
+     * Streams the response: its head, with Content-Type when given (checked as [respond] checks it) and [headers],
+     * then what [block] writes to the body, as it writes it. Each [ResponseBody.write] waits while the client's window
+     * (HTTP/2) or the connection's output (HTTP/1.1) is full. With a [contentLength] the body is that long; it must
+     * be. Without, HTTP/1.1 sends it in chunks (RFC 9112, 7.1), and to an HTTP/1.0 client until the connection closes.
+     * A HEAD request gets the head only, and a 204 or 304 response has no content.
      *
      * The response ends when [block] does, with the trailers it gave [ResponseBody.trailers]. If [block] throws once
      * the head is out, the response cannot be answered otherwise: HTTP/1.1 closes the connection where the body is,
@@ -88,6 +90,7 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
         require(contentLength >= -1) { "A negative length: $contentLength" }
         val noContent = status == 204 || status == 304
         require(!noContent || contentLength <= 0) { "A $status response has no content" }
+        require(contentType == null || fieldValueValid(contentType)) { "A Content-Type of visible characters, spaces and tabs inside" }
         val s = stream
         if (s != null) {
             s.owner.startStream(s, status, contentType, if (noContent) NO_LENGTH else contentLength, headers, noContent)
@@ -495,6 +498,9 @@ suspend inline fun TcpConnection.serveHttp(
                 if (!response.written) response.respond(500, null, EMPTY)
                 // What is left of the body is read past, if the response let the connection go on.
                 if (response.last || input.state != BODY_DONE && !input.discard()) break@requests
+                // Pipelined responses go out as they add up: a chunk of small requests for a large body each would
+                // otherwise make the connection hold all of their responses at once.
+                if (pendingOutput >= FLUSH_AT) flush()
             }
             val rest = input.length - input.position
             if (rest > 0) {

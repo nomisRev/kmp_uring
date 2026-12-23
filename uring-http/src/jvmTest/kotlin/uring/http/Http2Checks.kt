@@ -3,9 +3,11 @@ package uring.http
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.PrintStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
@@ -47,6 +49,9 @@ private val STREAM_LENGTH = "/stream-length".encodeToByteArray()
 private val STREAM_FAIL = "/stream-fail".encodeToByteArray()
 private val OWN = "/own".encodeToByteArray()
 private val NO_CONTENT = "/204".encodeToByteArray()
+private val LATE_BODY = "/late-body".encodeToByteArray()
+private val HUGE = "/huge".encodeToByteArray()
+private val HUGE_BODY = ByteArray(6 shl 20) { (it % 251).toByte() }
 private val ANNOUNCE = HttpFields().add("trailer".encodeToByteArray(), "x-sum".encodeToByteArray())
 private val OWN_FIELDS = HttpFields().add("cache-control".encodeToByteArray(), "no-store".encodeToByteArray())
     .add("x-a".encodeToByteArray(), "b".encodeToByteArray())
@@ -69,6 +74,7 @@ fun main() {
     hpack()
     val hangCancelled = CountDownLatch(1)
     val streamCancelled = CountDownLatch(1)
+    val lateBodies = LinkedBlockingQueue<Long>()
     val server = Server(UringConfig(port = PORT, threads = 1)) {
         it.serveHttp { request, response ->
             when {
@@ -113,6 +119,12 @@ fun main() {
                 }
                 request.pathEquals(OWN) -> response.respond(200, null, HELLO, OWN_FIELDS)
                 request.pathEquals(NO_CONTENT) -> response.respond(204, null, ByteArray(0))
+                request.pathEquals(LATE_BODY) -> {
+                    response.respond(200, null, HELLO)
+                    var length = 0L
+                    while (request.receiveBody()) length += request.bodyLength
+                    lateBodies.add(length)
+                }
                 request.pathEquals(HANG) -> try {
                     awaitCancellation()
                 } finally {
@@ -132,8 +144,12 @@ fun main() {
     headHasNoContent()
     manyStreams()
     streamedResponses(streamCancelled)
+    backlogHoldsResponses()
+    bodyAfterResponse(lateBodies)
+    framesAfterServerReset()
     check(runBlocking { server.stop(5.seconds) })
     stopEndsWithGoAway()
+    secondGoAwayKeepsLastStream()
     idleEndsWithGoAway()
     windowsGrow()
     println("HTTP/2 checks passed")
@@ -564,6 +580,7 @@ private fun idleEndsWithGoAway() {
                     response.respond(200, null, "slow".encodeToByteArray())
                 }
                 request.pathEquals(LARGE) -> response.respond(200, null, BODY)
+                request.pathEquals(HUGE) -> response.respond(200, null, HUGE_BODY)
                 else -> response.respond(200, TEXT, HELLO)
             }
         }
@@ -663,11 +680,113 @@ private fun idleEndsWithGoAway() {
                 c.goAway(1, opened).idle("after a slow response")
             }
         },
+        {
+            // A client that reads slowly through a small receive buffer: its window lets 4 MiB out at once, more than
+            // the connection lets wait, which takes longer than the timeout to read. The server waits to read on
+            // meanwhile, and sends the rest once it reads the WINDOW_UPDATE frames: DATA going out is not idle.
+            H2(receiveBuffer = 65536).use { c ->
+                c.frame(SETTINGS, 0, 0, byteArrayOf(0, 4) + int32(4 shl 20)) // SETTINGS_INITIAL_WINDOW_SIZE
+                c.windowUpdate(0, 16 shl 20)
+                val start = TimeSource.Monotonic.markNow()
+                c.request(1, "/huge")
+                val body = ByteArrayOutputStream()
+                while (body.size() < HUGE_BODY.size) {
+                    val f = c.next()
+                    noGoAway(f)
+                    if (f.type != DATA) continue
+                    body.write(f.payload)
+                    c.windowUpdate(1, f.payload.size)
+                    if (body.size() < 4 shl 20) Thread.sleep(15)
+                }
+                check(start.elapsedNow() > 2.seconds)
+                check(body.toByteArray().contentEquals(HUGE_BODY))
+                c.goAway(1, TimeSource.Monotonic.markNow())
+            }
+        },
     )
     val failures = AtomicReference<Throwable>()
     checks.map { thread { runCatching(it).onFailure { failures.compareAndSet(null, it) } } }.forEach { it.join() }
     failures.get()?.let { throw it }
     check(runBlocking { server.stop(5.seconds) })
+}
+
+// A client that opens large windows and asks for many large responses in one chunk: the server lets no more output
+// wait than its backlog, and the streams beyond it wait among the 100 it takes, so that the rest are refused. Each
+// response it takes comes whole as the client reads.
+private fun backlogHoldsResponses() = H2().use { c ->
+    c.frame(SETTINGS, 0, 0, byteArrayOf(0, 4) + int32(Int.MAX_VALUE)) // SETTINGS_INITIAL_WINDOW_SIZE
+    c.windowUpdate(0, Int.MAX_VALUE - 65535)
+    // :method GET and :scheme http from the static table; :path /large and :authority a added to the dynamic one by
+    // the first request, and taken from it by the others: 13 bytes each, so that all come in one chunk.
+    val first = byteArrayOf(0x82.toByte(), 0x86.toByte(), 0x44, 6) + "/large".encodeToByteArray() + byteArrayOf(0x41, 1, 'a'.code.toByte())
+    val next = byteArrayOf(0x82.toByte(), 0x86.toByte(), 0xBF.toByte(), 0xBE.toByte())
+    val ids = IntArray(150) { 2 * it + 1 }
+    val batch = ByteArrayOutputStream()
+    for (id in ids) batch.write(frameBytes(HEADERS, END_STREAM or END_HEADERS, id, if (id == 1) first else next))
+    c.out.write(batch.toByteArray())
+    c.out.flush()
+    val done = c.responses(*ids)
+    val refused = done.count { it.second.reset == 7 } // REFUSED_STREAM
+    check(refused > 0) { "all ${ids.size} responses were taken at once" }
+    for ((id, r) in done) {
+        if (r.reset == 7) continue
+        check(r.status == 200 && r.reset == -1 && r.body.toByteArray().contentEquals(BODY)) { "stream $id: ${r.status} ${r.reset} ${r.body.size()}" }
+    }
+}
+
+// A handler that answers first and reads the body after: the request ends with an empty DATA frame, or with
+// trailers, and the handler learns of its end at once (8.1).
+private fun bodyAfterResponse(lengths: LinkedBlockingQueue<Long>) = H2().use { c ->
+    c.request(1, "/late-body", method = "POST", end = false)
+    c.request(3, "/late-body", method = "POST", end = false)
+    check(c.responses(1, 3).all { it.second.text == "Hello, World!" })
+    c.frame(DATA, 0, 1, "abc".encodeToByteArray())
+    c.frame(DATA, 0, 3, "abcd".encodeToByteArray())
+    // The ends come once the handlers have read what came before, and wait for more.
+    Thread.sleep(200)
+    c.frame(DATA, END_STREAM, 1, ByteArray(0))
+    c.frame(HEADERS, END_STREAM or END_HEADERS, 3, fieldBlock(listOf("x-sum" to "4")))
+    val ended = listOf(lengths.poll(2, TimeUnit.SECONDS), lengths.poll(2, TimeUnit.SECONDS))
+    check(ended.sortedBy { it ?: -1 } == listOf(3L, 4L)) { "the handlers read $ended" }
+}
+
+// What the client sends on a stream before the server's RST_STREAM reaches it, trailers too, is ignored (5.1): the
+// connection goes on.
+private fun framesAfterServerReset() = H2().use { c ->
+    c.request(1, "/stream-fail", method = "POST", end = false)
+    check(c.responses(1).single().second.reset == 2) // INTERNAL_ERROR
+    c.frame(DATA, 0, 1, "abc".encodeToByteArray())
+    c.frame(HEADERS, END_STREAM or END_HEADERS, 1, fieldBlock(listOf("x-sum" to "3")))
+    c.request(3, "/plaintext")
+    val r = c.responses(3) { f -> check(f.type != GOAWAY) { "GOAWAY with ${int32(f.payload, 4)}" } }.single().second
+    check(r.text == "Hello, World!")
+}
+
+// A GOAWAY for an error after the server's graceful one keeps the last stream of the first: the streams above it,
+// which the server ignored, can be tried again elsewhere (6.8).
+private fun secondGoAwayKeepsLastStream() {
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp { request, response ->
+            if (request.pathEquals(SLOW)) delay(500)
+            response.respond(200, null, "ok".encodeToByteArray())
+        }
+    }.started()
+    H2().use { c ->
+        c.request(1, "/slow")
+        Thread.sleep(100)
+        val stopper = thread { runBlocking { server.stop(5.seconds) } }
+        val first = c.next()
+        check(first.type == GOAWAY && int32(first.payload) == 1)
+        c.request(3, "/plaintext")
+        c.frame(PING, 0, 0, ByteArray(3)) // FRAME_SIZE_ERROR
+        while (true) {
+            val f = c.next()
+            if (f.type != GOAWAY) continue
+            check(int32(f.payload) == 1 && int32(f.payload, 4) == 6) { "GOAWAY ${int32(f.payload)} with ${int32(f.payload, 4)}" }
+            break
+        }
+        stopper.join()
+    }
 }
 
 // --- A client ---------------------------------------------------------------------------------------------------
@@ -687,8 +806,10 @@ private class Response {
     val text get() = body.toString()
 }
 
-private class H2(handshake: Boolean = true, private val ackPings: Boolean = true) : AutoCloseable {
-    val socket = Socket("127.0.0.1", PORT).apply {
+private class H2(handshake: Boolean = true, private val ackPings: Boolean = true, receiveBuffer: Int = 0) : AutoCloseable {
+    val socket = Socket().apply {
+        if (receiveBuffer > 0) receiveBufferSize = receiveBuffer
+        connect(InetSocketAddress("127.0.0.1", PORT))
         soTimeout = 5000
         tcpNoDelay = true
     }
@@ -850,10 +971,13 @@ private class H2(handshake: Boolean = true, private val ackPings: Boolean = true
     }
 }
 
+private fun requestBlock(method: String, path: String, extra: List<Pair<String, String>>): ByteArray =
+    fieldBlock(listOf(":method" to method, ":scheme" to "http", ":path" to path, ":authority" to "a") + extra)
+
 // Fields as literals without indexing, with new names, and not Huffman-coded (RFC 7541, 6.2.2).
-private fun requestBlock(method: String, path: String, extra: List<Pair<String, String>>): ByteArray {
+private fun fieldBlock(fields: List<Pair<String, String>>): ByteArray {
     val block = ByteArrayOutputStream()
-    for ((name, value) in listOf(":method" to method, ":scheme" to "http", ":path" to path, ":authority" to "a") + extra) {
+    for ((name, value) in fields) {
         block.write(0)
         block.write(name.length)
         block.write(name.toByteArray())

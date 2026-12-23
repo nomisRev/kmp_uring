@@ -78,6 +78,9 @@ class Proactor internal constructor(
     internal val closing: Boolean get() = requested.load() != RUNNING
     private var shutdown = RUNNING
 
+    /** A stop cancels the handlers, and ends connections at once. */
+    internal val cancelling: Boolean get() = shutdown == CANCELLING
+
     private val connections = ArrayList<TcpConnection?>()
     private val freeSlots = ArrayDeque<Int>()
     private val starved = ArrayList<TcpConnection>()
@@ -152,8 +155,20 @@ class Proactor internal constructor(
         return replaced
     }
 
-    /** There is no thread, or no longer one: nobody has to wait for it. */
+    /**
+     * There is no thread, or no longer one: nobody has to wait for it. What was posted to a ring that never ran, as a
+     * reload of the certificate during a start that failed, ends on [afterwards], as at a stop, and [post] refuses from
+     * here on.
+     */
     internal fun neverRuns() {
+        val late = remote.exchange(CLOSED)
+        if (late !== CLOSED) {
+            var task = inOrder(late)
+            while (task != null) {
+                runAfterwards(task.block)
+                task = task.next
+            }
+        }
         ready.complete()
         stopped.complete()
     }
@@ -253,7 +268,11 @@ class Proactor internal constructor(
         shutdown = next
         if (next == CANCELLING) {
             supervisor.cancel()
-            for (connection in connections) if (connection != null) endLinger(connection)
+            for (connection in connections) {
+                if (connection == null) continue
+                endLinger(connection)
+                if (connection.endsAfterSend) connection.abort()
+            }
         } else {
             supervisor.complete()
             for (connection in connections) connection?.drain()
@@ -394,7 +413,7 @@ class Proactor internal constructor(
     private var timerGeneration = 0
 
     override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) {
-        if (!onThread) {
+        if (!onThread || timersFull()) {
             val elsewhere = delayElsewhere(timeMillis) { continuation.resume(Unit) }
             continuation.invokeOnCancellation { elsewhere.cancel() }
             return
@@ -405,7 +424,8 @@ class Proactor internal constructor(
     }
 
     override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext): DisposableHandle {
-        if (!onThread) {
+        // It must not throw: kotlinx.coroutines has made withTimeout's coroutine a child by then, which would never end.
+        if (!onThread || timersFull()) {
             val elsewhere = delayElsewhere(timeMillis) { block.run() }
             return DisposableHandle { elsewhere.cancel() }
         }
@@ -415,6 +435,10 @@ class Proactor internal constructor(
     }
 
     // Off the thread there is no ring to ask: the cleanup of a coroutine that was refused, or one started undispatched.
+    // And past MAX_TIMERS the ring has no room: kotlinx.coroutines' own timer takes the rest, and they resume on the ring
+    // all the same.
+    private fun timersFull() = freeTimers.isEmpty() && timers.size >= MAX_TIMERS
+
     private fun delayElsewhere(timeMillis: Long, block: () -> Unit): Job =
         CoroutineScope(Dispatchers.Default).launch {
             delay(timeMillis.milliseconds)
@@ -576,7 +600,14 @@ class Proactor internal constructor(
                 if (c.endDeadline <= now) endLinger(c)
                 continue
             }
-            if (c.done) continue
+            if (c.done) {
+                // Its end waits for a send, which ends it all the same when it makes no progress.
+                if (c.endsAfterSend && c.sendDeadline <= now) {
+                    c.sendDeadline = Long.MAX_VALUE
+                    c.abort()
+                }
+                continue
+            }
             if (c.endDeadline <= now) c.handshakeExpired()
             if (c.inputDeadline <= now) c.expireInput()
             if (c.sending && c.sendDeadline <= now) {
@@ -648,7 +679,10 @@ class Proactor internal constructor(
             KIND_SEND -> {
                 val c = connections.getOrNull(slot)?.takeIf { it.generation == generation } ?: return
                 c.sent(res)
-                if (c.done && !c.recvArmed && !c.sending) release(c)
+                if (c.endsAfterSend && !c.sending) {
+                    c.endsAfterSend = false
+                    finished(c, c.lingersAfterSend())
+                } else if (c.done && !c.recvArmed && !c.sending) release(c)
             }
             KIND_TIMER -> timerFired(slot, generation, res)
             KIND_ACCEPT_RETRY -> armAccept()

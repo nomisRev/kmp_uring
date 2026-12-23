@@ -72,6 +72,7 @@ fun main() {
     largeBodies()
     fields()
     streamedResponses()
+    pipelinedLargeResponses()
     println("HTTP checks passed")
 }
 
@@ -621,6 +622,34 @@ private fun streamedResponses() {
 
 // A body much larger than the input buffers, read where it lies, of a length and chunked, over one connection; the
 // head can still be read after it.
+// Pipelined requests for large responses, which go out as they add up: each whole, and in order. And a Content-Type
+// that would split the head, refused as a field's value is, before anything is written.
+private fun pipelinedLargeResponses() {
+    val big = ByteArray(300_000) { (it % 251).toByte() }
+    val split = "text/plain\r\nx-injected: 1".bytes()
+    val server = Server(UringConfig(port = 0)) {
+        it.serveHttp { request, response ->
+            if (request.pathEquals("/split".bytes())) {
+                val respond = runCatching { response.respond(200, split, OK) }.exceptionOrNull()
+                val stream = runCatching { response.stream(200, split) {} }.exceptionOrNull()
+                response.respond(200, null, "${respond is IllegalArgumentException} ${stream is IllegalArgumentException}".bytes())
+            } else response.respond(200, null, big)
+        }
+    }.started()
+    val n = 40
+    Socket("127.0.0.1", server.port).use { socket ->
+        socket.soTimeout = 10_000
+        socket.send("GET /split HTTP/1.1\r\nHost: a\r\n\r\n" + GET.repeat(n - 1) + "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        val answer = String(socket.getInputStream().readAllBytes(), Charsets.ISO_8859_1).dated()
+        val body = String(big, Charsets.ISO_8859_1)
+        val expected = "HTTP/1.1 200 OK\r\n${DATE}Content-Length: 9\r\n\r\ntrue true" +
+            "HTTP/1.1 200 OK\r\n${DATE}Content-Length: ${big.size}\r\n\r\n$body".repeat(n - 1) +
+            "HTTP/1.1 200 OK\r\n${DATE}Connection: close\r\nContent-Length: ${big.size}\r\n\r\n$body"
+        check(answer == expected) { "${answer.length} bytes, not ${expected.length}: ${answer.take(200)}" }
+    }
+    runBlocking { check(server.stop(5.seconds)) }
+}
+
 private fun largeBodies() {
     val name = "x-name".encodeToByteArray()
     val server = Server(UringConfig(port = 0)) {

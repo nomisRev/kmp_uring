@@ -55,6 +55,7 @@ fun main() {
         closeNotify(certificate)
         keyUpdates(certificate)
         readOutputIsSent(certificate)
+        alertForABadRecord(certificate)
         manyAtOnce(certificate)
         notTls(certificate)
         handshakeTimeout(certificate)
@@ -191,6 +192,21 @@ private fun readOutputIsSent(certificate: TestCertificate) {
             check(answered == expected) { "records after the renegotiation, with $input: $answered" }
         }
     }
+}
+
+// A record that does not decrypt is answered with a fatal alert, which OpenSSL writes on the read that fails. The
+// handler then fails with a TlsException, and the connection ends once the alert is out. TLS 1.2 shows the alert's
+// type, as 1.3 does not.
+private fun alertForABadRecord(certificate: TestCertificate) {
+    Socket("127.0.0.1", PORT).use { raw ->
+        raw.soTimeout = 5000
+        val s = certificate.connect(PORT, protocols = arrayOf("TLSv1.2"), raw = raw)
+        check(s.line() == "null")
+        raw.getOutputStream().write(byteArrayOf(23, 3, 3, 0, 40) + ByteArray(40) { 7 })
+        val answer = raw.getInputStream().readAllBytes()
+        check(answer.isNotEmpty() && answer[0] == 21.toByte()) { "answered ${answer.take(5)} before the end" }
+    }
+    certificate.connect(PORT).use { check(it.line() == "null") }
 }
 
 private fun manyAtOnce(certificate: TestCertificate) {
@@ -392,8 +408,17 @@ internal class TestCertificate(dir: File, name: String) {
 
     fun config(protocols: List<String> = emptyList(), library: String = "libssl.so.3") = TlsConfig(chain, key, protocols, library)
 
-    fun connect(port: Int, alpn: List<String>? = null, protocols: Array<String>? = null, groups: Array<String>? = null): SSLSocket =
-        (context.socketFactory.createSocket("localhost", port) as SSLSocket).apply {
+    // Over [raw] when given, which the caller can then write to past TLS.
+    fun connect(
+        port: Int,
+        alpn: List<String>? = null,
+        protocols: Array<String>? = null,
+        groups: Array<String>? = null,
+        raw: Socket? = null,
+    ): SSLSocket {
+        val socket = if (raw == null) context.socketFactory.createSocket("localhost", port)
+        else context.socketFactory.createSocket(raw, "localhost", port, true)
+        return (socket as SSLSocket).apply {
             soTimeout = 5000
             sslParameters = sslParameters.also {
                 it.endpointIdentificationAlgorithm = "HTTPS"
@@ -403,6 +428,7 @@ internal class TestCertificate(dir: File, name: String) {
             }
             startHandshake()
         }
+    }
 
     private fun pem(type: String, der: ByteArray) =
         "-----BEGIN $type-----\n${Base64.getMimeEncoder(64, "\n".toByteArray()).encodeToString(der)}\n-----END $type-----\n"

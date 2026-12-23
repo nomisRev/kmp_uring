@@ -400,6 +400,7 @@ fun main() {
     startThatFails()
     startThatIsCancelled()
     aConnectionThatDoesNotRead()
+    copiedChunksStay()
     oneServerPerPort()
     lastOutputAfterAWait()
     largeOutputIsNotKept()
@@ -702,6 +703,43 @@ private fun aConnectionThatDoesNotRead() {
     runBlocking { check(server.stop(1.seconds, 5.seconds)) }
 }
 
+// The receive goes on past the pause until its cancel takes, and what comes then is copied out of the pool. A handler
+// that holds such a chunk while the ring takes in more, here across a yield, reads it whole and in order.
+private fun copiedChunksStay() {
+    val config = UringConfig(port = 0, ringEntries = 64, recvBuffers = 64, recvBufferSize = 128, recvBuffersPerConnection = 2)
+    val server = Server(config) { c ->
+        var expected = 0L
+        var inOrder = true
+        while (c.receive()) {
+            val at = c.chunkAddress
+            val length = c.chunkLength
+            yield()
+            for (i in 0 until length) if (getByte(at + i) != (expected++).toByte()) inOrder = false
+            c.release()
+        }
+        val answer = if (inOrder) expected else -1L
+        c.write(ByteArray(8) { (answer shr (56 - 8 * it)).toByte() })
+        c.flush()
+    }.started()
+    val total = 4 shl 20
+    server.connect().use { s ->
+        val sender = thread {
+            var sent = 0
+            while (sent < total) {
+                val n = minOf(total - sent, 65536)
+                s.getOutputStream().write(ByteArray(n) { (sent + it).toByte() })
+                sent += n
+            }
+            s.shutdownOutput()
+        }
+        s.soTimeout = 30_000
+        val answer = DataInputStream(s.getInputStream()).readLong()
+        check(answer == total.toLong()) { "the handler read $answer" }
+        sender.join()
+    }
+    runBlocking { check(server.stop(1.seconds, 5.seconds)) }
+}
+
 // Two servers that start at once on one port never both get it.
 private fun oneServerPerPort() {
     var both = 0
@@ -879,22 +917,28 @@ private fun deadlines() {
 
 private fun residentMiB() = File("/proc/self/status").readLines().first { it.startsWith("VmRSS:") }.filter { it.isDigit() }.toLong() / 1024
 
-// An accept that fails, here for want of descriptors, is tried again, also while all timers of the ring are taken.
+// An accept that fails, here for want of descriptors, is tried again, also while all timers of the ring are taken. And
+// withTimeout and delay work then too, on kotlinx.coroutines' own timer, and resume on the ring: a withTimeout that
+// threw would leave a child of its coroutine that never ends.
 private fun acceptsWithoutTimers() {
     val filled = CountDownLatch(1)
     val timers = CompletableDeferred<Job>()
+    val timeouts = AtomicInteger()
     val server = Server(UringConfig(port = 0, ringEntries = 4096, recvBuffers = 2, recvBufferSize = 128)) { c ->
+        if (timeouts.get() == 1) {
+            val ring = Thread.currentThread()
+            val timedOut = withTimeoutOrNull(50.milliseconds) { awaitCancellation() } == null
+            val afterTimeout = Thread.currentThread() === ring
+            delay(10)
+            val afterDelay = Thread.currentThread() === ring
+            c.write(byteArrayOf(if (timedOut && afterTimeout && afterDelay) 43 else 0))
+            c.flush()
+            return@Server
+        }
         if (!timers.isCompleted) {
             val on = currentCoroutineContext()[ContinuationInterceptor]!!
             timers.complete(CoroutineScope(on).launch {
-                repeat(Proactor.MAX_TIMERS) {
-                    launch {
-                        try {
-                            delay(60_000)
-                        } catch (_: IllegalStateException) { // the table is full
-                        }
-                    }
-                }
+                repeat(Proactor.MAX_TIMERS) { launch { delay(60_000) } }
                 yield() // behind the children, which take the timers first
                 filled.countDown()
             })
@@ -917,6 +961,8 @@ private fun acceptsWithoutTimers() {
         held.forEach { it.close() }
     }
     spare.use { check(it.getInputStream().read() == 42) }
+    timeouts.set(1)
+    server.connect().use { check(it.getInputStream().read() == 43) { "withTimeout or delay failed with the timers taken" } }
     runBlocking {
         timers.await().cancelAndJoin()
         check(server.stop(1.seconds, 5.seconds))

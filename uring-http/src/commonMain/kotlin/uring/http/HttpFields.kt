@@ -26,7 +26,7 @@ class HttpFields {
             "A field name is a token in lower case: ${name.decodeToString()}"
         }
         require(FORBIDDEN.none { it.contentEquals(name) }) { "The server writes ${name.decodeToString()} itself, or it is not a response's" }
-        require(valueValid(value)) { "A field value of visible characters, spaces and tabs inside: ${value.decodeToString()}" }
+        require(fieldValueValid(value)) { "A field value of visible characters, spaces and tabs inside: ${value.decodeToString()}" }
         if (size == names.size) {
             names = names.copyOf(2 * size)
             values = values.copyOf(2 * size)
@@ -55,18 +55,6 @@ class HttpFields {
         return n
     }
 
-    private fun valueValid(value: ByteArray): Boolean {
-        if (value.isEmpty()) return true
-        if (blank(value[0]) || blank(value[value.size - 1])) return false
-        for (b in value) {
-            val c = b.toInt() and 0xFF
-            if (c < 0x20 && c != 0x09 || c == 0x7F) return false
-        }
-        return true
-    }
-
-    private fun blank(b: Byte) = b == ' '.code.toByte() || b == '\t'.code.toByte()
-
     private companion object {
         val FORBIDDEN = listOf(
             "content-length", "content-type", "date", "transfer-encoding", "connection", "keep-alive", "proxy-connection",
@@ -74,3 +62,16 @@ class HttpFields {
         ).map { it.encodeToByteArray() }
     }
 }
+
+/** Whether [value] is a field value: visible characters, with spaces and tabs only inside it (RFC 9110, 5.5). */
+internal fun fieldValueValid(value: ByteArray): Boolean {
+    if (value.isEmpty()) return true
+    if (blank(value[0]) || blank(value[value.size - 1])) return false
+    for (b in value) {
+        val c = b.toInt() and 0xFF
+        if (c < 0x20 && c != 0x09 || c == 0x7F) return false
+    }
+    return true
+}
+
+private fun blank(b: Byte) = b == ' '.code.toByte() || b == '\t'.code.toByte()

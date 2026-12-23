@@ -311,6 +311,10 @@ internal class Http2Connection(
     private var writerIdle: CancellableContinuation<Unit>? = null
     private var readerWaits: CancellableContinuation<Unit>? = null
 
+    // DATA waits in the output or goes out. While it does the connection is not idle, however slowly the client reads:
+    // UringConfig.sendTimeout ends one that reads nothing.
+    private var dataOut = false
+
     // Streamed bodies' writers that wait for the output to drain, and a list to swap with as they are woken.
     private var drainWaiters = ArrayList<CancellableContinuation<Unit>>()
     private var wokenWaiters = ArrayList<CancellableContinuation<Unit>>()
@@ -363,7 +367,7 @@ internal class Http2Connection(
             reading = false
             connection.release()
             if (ended || goAwayStream >= 0 && streams.isEmpty()) return
-            if (connection.pendingOutput + sideLength > MAX_BACKLOG) {
+            if (backlogged()) {
                 wake()
                 suspendCancellableCoroutine { readerWaits = it }
             }
@@ -654,7 +658,15 @@ internal class Http2Connection(
         }
         // A client's streams are odd, and each is above the last (5.1.1).
         if (id and 1 == 0) return connectionError(PROTOCOL_ERROR)
-        if (id <= lastStream) return connectionError(if (closedState(id) == UNKNOWN) PROTOCOL_ERROR else STREAM_CLOSED)
+        if (id <= lastStream) {
+            val state = closedState(id)
+            // Sent before the client had the server's RST_STREAM, as trailers can be: ignored (5.1), once decoded.
+            if (state == RESET) {
+                if (!decoder.decode(at, length, discarded)) connectionError(COMPRESSION_ERROR)
+                return
+            }
+            return connectionError(if (state == UNKNOWN) PROTOCOL_ERROR else STREAM_CLOSED)
+        }
         lastStream = id
         if (goAwayStream >= 0 || streams.size + closedRunning >= MAX_STREAMS) {
             if (!decoder.decode(at, length, discarded)) return connectionError(COMPRESSION_ERROR)
@@ -922,7 +934,7 @@ internal class Http2Connection(
         } finally {
             s.running = false
             dropBody(s)
-            if (--handling == 0 && !ended) connection.setInputDeadline(timeouts.idle)
+            if (--handling == 0 && !ended && !dataOut) connection.setInputDeadline(timeouts.idle)
             if (s.closed) {
                 closedRunning--
                 idle.add(s)
@@ -1053,7 +1065,7 @@ internal class Http2Connection(
                 currentCoroutineContext().ensureActive()
                 throw IllegalStateException("The stream was closed")
             }
-            if (connection.pendingOutput + sideLength > MAX_BACKLOG) {
+            if (backlogged()) {
                 wake()
                 suspendCancellableCoroutine { drainWaiters.add(it) }
                 continue
@@ -1075,6 +1087,7 @@ internal class Http2Connection(
             frameHeader(out, n, DATA, 0, s.id)
             copyToNative(bytes, at, out + FRAME_HEADER, n)
             commit(FRAME_HEADER + n)
+            dataOut = true
             at += n
             s.sendWindow -= n
             sendWindow -= n
@@ -1097,6 +1110,7 @@ internal class Http2Connection(
             frameHeader(out, 0, DATA, END_STREAM, s.id)
             commit(FRAME_HEADER)
         }
+        dataOut = true
         localEnd(s)
     }
 
@@ -1140,12 +1154,14 @@ internal class Http2Connection(
         }
     }
 
-    // Sends what the windows allow of the pending body, and waits in [blocked] for the rest (6.9.1).
+    // Sends what the windows allow of the pending body, and waits in [blocked] for the rest (6.9.1). It waits too while
+    // the connection's output is more than it lets wait: a client that opens large windows and asks for many responses
+    // in one chunk would otherwise make it hold all of their bodies at once.
     private fun send(s: Http2Stream) {
         val body = s.pending ?: return
         while (true) {
             val left = body.size - s.pendingOffset
-            val n = minOf(left.toLong(), maxFrame.toLong(), s.sendWindow, sendWindow).toInt()
+            val n = if (backlogged()) 0 else minOf(left.toLong(), maxFrame.toLong(), s.sendWindow, sendWindow).toInt()
             if (n <= 0) {
                 if (!s.blocked) {
                     s.blocked = true
@@ -1166,18 +1182,17 @@ internal class Http2Connection(
             s.pendingOffset += n
             s.sendWindow -= n
             sendWindow -= n
-            // While no handler runs, DATA going out shows that the client reads: the connection is not idle.
-            if (handling == 0 && !ended) connection.setInputDeadline(timeouts.idle)
+            dataOut = true
             if (n == left) break
         }
         s.pending = null
         localEnd(s)
     }
 
-    // Lets the blocked streams send again, in the order they were blocked.
+    // Lets the blocked streams send again, in the order they were blocked, until the output is full.
     private fun resume() {
         var i = 0
-        while (i < blocked.size && sendWindow > 0) {
+        while (i < blocked.size && sendWindow > 0 && !backlogged()) {
             val s = blocked[i]
             if (s.sendWindow <= 0) {
                 i++
@@ -1226,7 +1241,11 @@ internal class Http2Connection(
         }
         s.pending = null
         remember(s.id, reset)
-        if (s.running) closedRunning++ else {
+        if (s.running) {
+            closedRunning++
+            // A handler that waits for the body: after the response, the request may end with no DATA left (8.1).
+            wakeBody(s)
+        } else {
             dropBody(s)
             idle.add(s)
         }
@@ -1269,11 +1288,12 @@ internal class Http2Connection(
         ended = true
     }
 
+    // A second GOAWAY, as for an error after a graceful one, keeps the last stream of the first (6.8).
     private fun goAway(code: Int) {
-        goAwayStream = lastStream
+        if (goAwayStream < 0) goAwayStream = lastStream
         val out = reserve(FRAME_HEADER + 8)
         frameHeader(out, 8, GOAWAY, 0, 0)
-        put32(out + FRAME_HEADER, lastStream)
+        put32(out + FRAME_HEADER, goAwayStream)
         put32(out + FRAME_HEADER + 4, code)
         commit(FRAME_HEADER + 8)
     }
@@ -1306,8 +1326,9 @@ internal class Http2Connection(
 
     private fun reserve(n: Int): Long {
         if (!flushing) return connection.reserve(n)
+        require(n >= 0 && n <= Int.MAX_VALUE - sideLength)
         if (sideLength + n > sideCapacity) {
-            val capacity = maxOf(2 * sideCapacity, sideLength + n, 16384)
+            val capacity = maxOf(minOf(2L * sideCapacity, Int.MAX_VALUE.toLong()).toInt(), sideLength + n, 16384)
             val bigger = NativeMemory.allocate(capacity.toLong())
             if (side != 0L) {
                 copyMemory(side, bigger, sideLength)
@@ -1318,6 +1339,9 @@ internal class Http2Connection(
         }
         return side + sideLength
     }
+
+    // More output waits than the connection lets wait: the reader and the bodies wait for the writer.
+    private fun backlogged() = connection.pendingOutput + sideLength > MAX_BACKLOG
 
     private fun commit(n: Int) {
         if (flushing) sideLength += n else connection.commit(n)
@@ -1351,12 +1375,18 @@ internal class Http2Connection(
                         for (waiter in waiters) waiter.resume(Unit)
                         waiters.clear()
                     }
+                    if (blocked.isNotEmpty() && !ended) resume()
                 }
                 if (connection.pendingOutput == 0) {
+                    if (dataOut) {
+                        dataOut = false
+                        if (handling == 0 && !ended) connection.setInputDeadline(timeouts.idle)
+                    }
                     if (outputDone) return
                     suspendCancellableCoroutine { writerIdle = it }
                     continue
                 }
+                if (dataOut && handling == 0 && !ended) connection.setInputDeadline(Duration.INFINITE)
                 flushing = true
                 try {
                     connection.flush()

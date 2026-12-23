@@ -55,16 +55,14 @@ class TcpConnection internal constructor(
         private set
 
     // Received chunks not yet released: buffer ids and lengths, a growing ring. An id below 0 is a chunk copied out of
-    // the pool, at offset -1 - id of the spill.
+    // the pool, to memory of its own at [copies].
     private var ids = IntArray(16)
     private var lengths = IntArray(16)
+    private var copies = LongArray(16)
     private var head = 0
     private var count = 0
 
-    // Chunks past the connection's share of the pool, copied out (see received): appended, and freed with the last.
-    private var spill = 0L
-    private var spillCapacity = 0
-    private var spillLength = 0
+    // Chunks past the connection's share of the pool, copied out (see received).
     private var spilled = 0
     private var eof = false
     private var readError = 0
@@ -90,6 +88,9 @@ class TcpConnection internal constructor(
     // The send under way is of what OpenSSL wrote on a read, and no flush waits for it. Its errno if it failed.
     private var backgroundSend = false
     private var backgroundSendError = -1
+
+    // The handler ended during a background send: the connection ends once it is sent (see finish).
+    internal var endsAfterSend = false
 
     internal var tls: TlsSession? = null
 
@@ -274,7 +275,7 @@ class TcpConnection internal constructor(
 
     private fun headAddress(): Long {
         val id = ids[head]
-        return if (id >= 0) proactor.buffers.address(id) else spill + (-1 - id)
+        return if (id >= 0) proactor.buffers.address(id) else copies[head]
     }
     val chunkLength: Int get() {
         checkOwner()
@@ -299,11 +300,9 @@ class TcpConnection internal constructor(
         check(count > 0)
         val id = ids[head]
         if (id >= 0) proactor.buffers.recycle(id)
-        else if (--spilled == 0) {
-            Linux.free(spill, spillCapacity.toLong())
-            spill = 0
-            spillCapacity = 0
-            spillLength = 0
+        else {
+            Linux.free(copies[head], lengths[head].toLong())
+            spilled--
         }
         head = (head + 1) and (ids.size - 1)
         count--
@@ -318,36 +317,22 @@ class TcpConnection internal constructor(
 
     // The receive pauses once the connection holds its share, but the kernel goes on filling buffers until the cancel
     // takes: many, while the ring's thread waits for a processor. Those are copied out, and go back to the pool at once.
+    // Each copy has memory of its own, which does not move while a handler holds its address, and is freed with it.
     internal fun received(id: Int, length: Int) {
         if (count == ids.size) grow()
         val at = (head + count) and (ids.size - 1)
         if (count - spilled < proactor.recvBuffersPerConnection) ids[at] = id
         else {
-            ids[at] = -1 - spillOut(proactor.buffers.address(id), length)
+            val copy = Linux.allocate(length.toLong())
+            copyMemory(proactor.buffers.address(id), copy, length)
             proactor.buffers.recycle(id)
+            ids[at] = -1
+            copies[at] = copy
+            spilled++
         }
         lengths[at] = length
         count++
         wakeReader()
-    }
-
-    private fun spillOut(from: Long, length: Int): Int {
-        if (spillLength + length > spillCapacity) {
-            val capacity = maxOf(2L * spillCapacity, spillLength.toLong() + length, 65536L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            check(spillLength + length <= capacity) { "more than 2 GiB past the receive pause" }
-            val bigger = Linux.allocate(capacity.toLong())
-            if (spill != 0L) {
-                copyMemory(spill, bigger, spillLength)
-                Linux.free(spill, spillCapacity.toLong())
-            }
-            spill = bigger
-            spillCapacity = capacity
-        }
-        copyMemory(from, spill + spillLength, length)
-        val offset = spillLength
-        spillLength += length
-        spilled++
-        return offset
     }
 
     internal fun endOfInput(result: Int) {
@@ -366,12 +351,15 @@ class TcpConnection internal constructor(
     private fun grow() {
         val newIds = IntArray(ids.size * 2)
         val newLengths = IntArray(ids.size * 2)
+        val newCopies = LongArray(ids.size * 2)
         for (i in 0 until count) {
             newIds[i] = ids[(head + i) and (ids.size - 1)]
             newLengths[i] = lengths[(head + i) and (ids.size - 1)]
+            newCopies[i] = copies[(head + i) and (ids.size - 1)]
         }
         ids = newIds
         lengths = newLengths
+        copies = newCopies
         head = 0
     }
 
@@ -473,10 +461,10 @@ class TcpConnection internal constructor(
     internal fun sent(res: Int) {
         check(sending)
         val w = writer
-        val active = if (backgroundSend) !done else w?.isActive ?: job.isActive
+        val active = if (backgroundSend) !done || endsAfterSend else w?.isActive ?: job.isActive
         if (res > 0) outSent += res
         val t = tls
-        if (res > 0 && active && !done) {
+        if (res > 0 && active && (!done || endsAfterSend)) {
             val length = t?.cipherLength ?: outLength
             if (outSent < length) {
                 proactor.send(this, (t?.cipher ?: out) + outSent, length - outSent)
@@ -535,13 +523,24 @@ class TcpConnection internal constructor(
 
     // A wait for input does not show that the peer has read the output before it. So a handler that ends after one, as
     // at a stop or a timeout, lingers too while the peer has not acknowledged all of it (RFC 9112, 9.6).
+    //
+    // What OpenSSL wrote on a read may still be on its way, as the alert for a record that did not decrypt, which ends
+    // the handler with a TlsException. A shutdown now would cut it off, so the connection ends after it is sent, and
+    // lingers as after an answer. UringConfig.sendTimeout bounds the wait, and a stop that cancels ends it.
     internal fun finish(completed: Boolean) {
         done = true
         while (count > 0) releaseChunk()
         tls?.releasePlain()
+        if (backgroundSend && !proactor.cancelling) {
+            endsAfterSend = true
+            return
+        }
         val linger = completed && !eof && !sending && !writeFailed && (answered || proactor.unacknowledged(fd) > 0)
         proactor.finished(this, linger)
     }
+
+    /** Whether the connection, whose end waited for a background send, lingers: what it sent is an answer. */
+    internal fun lingersAfterSend(): Boolean = !eof && !writeFailed && backgroundSendError < 0
 
     internal fun releaseBuffers() {
         if (out != 0L) {

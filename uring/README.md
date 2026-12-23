@@ -26,7 +26,8 @@ fat JAR sets the equivalent manifest attribute.
 * Use the connection only during its handler, on its proactor. Keep one reader and
   one writer. Return to the proactor after doing blocking work on another dispatcher.
   Long-running CPU work on the proactor delays all connections and timers there.
-  A ring holds 65536 timers (`delay`, `withTimeout`) at once; one more throws `IllegalStateException`.
+  A ring holds 65536 timers (`delay`, `withTimeout`) at once. Past that, and off the ring's thread,
+  kotlinx.coroutines' own timer takes them, and they resume on the proactor all the same.
   Connections take none.
 * A received address expires at `release()`. A write reservation lasts until the
   next write operation. Commit at most the reserved length. Raw addresses are unsafe
@@ -36,7 +37,8 @@ fat JAR sets the equivalent manifest attribute.
   without MORE requires another receive. Buffer exhaustion waits for recycled buffers.
   A connection holds at most `recvBuffersPerConnection` of them: its receive pauses there,
   and resumes once the handler has released half. What the kernel receives for it before the
-  pause takes effect is copied out, so its buffers go back to the pool at once.
+  pause takes effect is copied out, so its buffers go back to the pool at once. Each copy has
+  memory of its own, which stays where it is until `release()` frees it.
 * Cancelling a flush aborts the connection. A prefix might have reached the peer.
   The output mapping and descriptor stay owned until the terminal send and receive
   completions arrive. Retry a partial send only while its writer is active.
@@ -91,7 +93,8 @@ start throws when the library, the certificate chain or the key does not load. E
 connection has an SSL object and two memory BIOs: what the ring receives goes into OpenSSL,
 plaintext comes out into a pool buffer, and records go out from a buffer of their own, so
 TLS needs no system call of its own. What OpenSSL writes on a read, as an alert, is sent even
-when the handler writes nothing. A handler that returns sends close_notify. The server takes
+when the handler writes nothing, and when the read failed and ended the handler: the connection
+ends once it is out. A handler that returns sends close_notify. The server takes
 TLS 1.2 and 1.3 with ECDHE and AEAD ciphers, without renegotiation or compression, exchanges
 keys over X25519, P-256 or P-384 (and X25519MLKEM768 where OpenSSL has it), and resumes
 sessions with tickets. A peer that breaks the protocol throws `TlsException`, a
@@ -155,34 +158,38 @@ failure, timeout cancellation, a stalled send, two receive buffers, dispatcher h
 cancellation after a queued resume, graceful drain, escalation to cancellation, suspending
 finalizers, restart, `start` on a taken port, `stop` with its grace period and timeout, clients
 that reset, and detached work on a proactor that stops or has failed. They also cover a
-connection whose handler does not read, two servers that start at once on one port, output not
-yet acknowledged when a handler ends after a wait, large output on a kept connection, input
-deadlines, a send that stalls for longer than its timeout and a slow one that does not, an
-accept that fails while all timers are taken, a task of the application that throws, and a
-handler that stops another server. HTTP checks cover the Date of responses, what HTTP Garden
-found (Host, the forms of a target, later versions, empty lines before a request), heads split
-across receives or larger than the limit in one, how connections end, request bodies
-(Content-Length and chunked split at every byte, the framings refused, the limit, 100-continue,
-what a handler leaves, and 96 MiB on one connection), and the timeouts: for a client that sends
-nothing, a head that trickles in, half a preface, a connection left idle, a slow handler and a
-body that stops. HTTP/2 checks cover the HPACK examples of RFC 7541, streams that run at once,
-a response that waits for the flow-control windows, a handler that fails or whose stream is
-reset, handlers that outlive their reset, request bodies (padded, past the windows, above the
-limit, left by the handler, or sent past a stream's window), a handler that does not read,
-which holds back no other stream, windows that grow while a handler reads, within their limits,
-and not for a client that does not answer PING, frames split byte by byte, HEAD, stopping with
-GOAWAY, and the GOAWAY of an idle connection, also with a request left open, a body that stops
-or a window kept shut, and none while a slow handler runs or windows open slowly. TLS checks,
-with the JDK as the client and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with
-25), cover ALPN and its refusal, the groups of key exchange, a megabyte both ways, records
-split every 7 bytes, close_notify, key updates, the alert that refuses a renegotiation while
-the handler waits for input, 100 handshakes at once, cleartext sent to the TLS port, the
-handshake timeout for a silent client and for a partial ClientHello, a handshake and a linger
-while all of the ring's timers are taken, a certificate reloaded on two rings, also from a
-handler and from files that do not load, a stop during a handshake, and what `start` says about
-a missing library, chain or matching key. HTTPS checks run the JDK's HTTP client over HTTP/2
-and HTTP/1.1: many streams, large bodies, uploads with a length and without, at once and above
-the limit, HEAD and a graceful stop.
+connection whose handler does not read, one that holds chunks copied out of the pool while more
+come, two servers that start at once on one port, output not yet acknowledged when a handler
+ends after a wait, large output on a kept connection, input deadlines, a send that stalls for
+longer than its timeout and a slow one that does not, an accept that fails while all timers are
+taken, and `withTimeout` and `delay` then, a task of the application that throws, and a handler
+that stops another server. HTTP checks cover the Date of responses, what HTTP Garden found
+(Host, the forms of a target, later versions, empty lines before a request), heads split across
+receives or larger than the limit in one, how connections end, request bodies (Content-Length
+and chunked split at every byte, the framings refused, the limit, 100-continue, what a handler
+leaves, and 96 MiB on one connection), pipelined requests whose large responses add up, a
+Content-Type that would add a field, and the timeouts: for a client that sends nothing, a head
+that trickles in, half a preface, a connection left idle, a slow handler and a body that stops.
+HTTP/2 checks cover the HPACK examples of RFC 7541, streams that run at once, a response that
+waits for the flow-control windows, a handler that fails or whose stream is reset, handlers
+that outlive their reset, request bodies (padded, past the windows, above the limit, left by
+the handler, or sent past a stream's window), a handler that does not read, which holds back no
+other stream, windows that grow while a handler reads, within their limits, and not for a
+client that does not answer PING, more responses at once than the output holds, a body that
+ends after its response, frames for a stream the server reset, a second GOAWAY, frames split
+byte by byte, HEAD, stopping with GOAWAY, and the GOAWAY of an idle connection, also with a
+request left open, a body that stops or a window kept shut, and none while a slow handler runs,
+windows open slowly or a client reads a large body slowly. TLS checks, with the JDK as the
+client and the image's OpenSSL in the server (3.0 with Java 22, 3.5 with 25), cover ALPN and
+its refusal, the groups of key exchange, a megabyte both ways, records split every 7 bytes,
+close_notify, key updates, the alert that refuses a renegotiation while the handler waits for
+input, the fatal alert for a record that does not decrypt, 100 handshakes at once, cleartext
+sent to the TLS port, the handshake timeout for a silent client and for a partial ClientHello,
+a handshake and a linger while all of the ring's timers are taken, a certificate reloaded on
+two rings, also from a handler and from files that do not load, a stop during a handshake, and
+what `start` says about a missing library, chain or matching key. HTTPS checks run the JDK's
+HTTP client over HTTP/2 and HTTP/1.1: many streams, large bodies, uploads with a length and
+without, at once and above the limit, HEAD and a graceful stop.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine
