@@ -99,11 +99,13 @@ internal class Ring(entries: Int) {
             )
             mapped = ringMemory
             bytes = ringSize
+            if (memoryChecked) memoryOpened(ringMemory, ringSize, "the submission and completion queues")
             sqesSize = sqEntries.toLong() * Uring.SQE_SIZE
             sqes = Linux.check(
                 syscall6(Linux.SYS_MMAP, 0, sqesSize, Linux.PROT_RW, Linux.MAP_SHARED or Linux.MAP_POPULATE, fd.toLong(), Uring.OFF_SQES),
                 "mmap of the SQEs",
             )
+            if (memoryChecked) memoryOpened(sqes, sqesSize, "the SQEs")
             sqHead = ringMemory + getInt(sqOff)
             sqTail = ringMemory + getInt(sqOff + 4)
             sqMask = getInt(ringMemory + getInt(sqOff + 8))
@@ -116,7 +118,7 @@ internal class Ring(entries: Int) {
             tail = getInt(sqTail)
             cachedHead = tail
         } catch (failure: Throwable) {
-            if (mapped != 0L) Linux.free(mapped, bytes)
+            if (mapped != 0L) Linux.unmap(mapped, bytes)
             if (opened >= 0) Linux.close(opened)
             Linux.free(params, 4096)
             throw failure
@@ -217,8 +219,8 @@ internal class Ring(entries: Int) {
         }
         Linux.free(params, 4096)
         if (overflow != 0L) Linux.free(overflow, overflowCapacity * 64L)
-        Linux.free(sqes, sqesSize)
-        Linux.free(ringMemory, ringSize)
+        Linux.unmap(sqes, sqesSize)
+        Linux.unmap(ringMemory, ringSize)
         Linux.close(fd)
     }
 }
@@ -247,6 +249,8 @@ internal class BufferRing(ring: Ring, val group: Int, val count: Int, val size: 
                 val rc = syscall6(Linux.SYS_IO_URING_REGISTER, ring.fd.toLong(), Uring.REGISTER_PBUF_RING.toLong(), reg, 1)
                 if (rc < 0) Linux.free(memory, count.toLong() * size)
                 Linux.check(rc, "registering a buffer ring")
+                // The kernel has the buffers until a completion hands one over (see selected).
+                if (memoryChecked) memoryClosed(memory, count.toLong() * size, "lent to the kernel")
             } catch (failure: Throwable) {
                 Linux.free(entries, count * 16L)
                 throw failure
@@ -262,11 +266,16 @@ internal class BufferRing(ring: Ring, val group: Int, val count: Int, val size: 
         Linux.free(memory, count.toLong() * size)
     }
 
-    fun selected() { available-- }
+    /** The kernel filled buffer [id] with [length] bytes: the code has them, until [recycle]. */
+    fun selected(id: Int, length: Int) {
+        available--
+        if (memoryChecked) memoryOpened(address(id), length.toLong(), "receive buffer $id")
+    }
 
     fun address(id: Int): Long = memory + id.toLong() * size
 
     fun recycle(id: Int) {
+        if (memoryChecked) memoryClosed(address(id), size.toLong(), "recycled, lent to the kernel")
         val entry = entries + (tail and (count - 1)).toLong() * 16
         putLong(entry, address(id))
         putInt(entry + 8, size)

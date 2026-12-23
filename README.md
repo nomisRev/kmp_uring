@@ -80,12 +80,12 @@ eleven other implementations encoded them, into the fields their stories say.
 LineFuzz hold the head, chunk-line and field-line parsers against the RFC's grammar written as regular expressions, and
 HpackFuzz holds the HPACK decoder against the JDK's, with a hook that fails a read of native memory outside the input.
 Http1Fuzz and Http2Fuzz send connections, cut anywhere, to a server in the fuzzer's process: it must not fail or hang,
-and over HTTP/2 must send frames the client could decode, on streams it opened, within the windows it gave. They
-found a chunk size above 2^60 that was taken, and a bug in the JDK's own HPACK decoder (JDK 25 and 26): when a dynamic
-table size update leaves the table's ring exactly full, its tail is left past the end, and the next field added after
-an eviction throws ArrayIndexOutOfBoundsException in `jdk.internal.net.http.hpack.SimpleHeaderTable$CircularBuffer`.
-Two blocks show it: `400000400000` adds two empty fields of 32 octets, then `3f246500` sets the table to 67 octets and adds a
-third.
+and over HTTP/2 must send frames the client could decode, on streams it opened, within the windows it gave, and its
+native memory is checked (`-During.checkMemory=true`, see [uring](uring/README.md)). They found a chunk size above 2^60
+that was taken, and a bug in the JDK's own HPACK decoder (JDK 25 and 26): when a dynamic table size update leaves the
+table's ring exactly full, its tail is left past the end, and the next field added after an eviction throws
+ArrayIndexOutOfBoundsException in `jdk.internal.net.http.hpack.SimpleHeaderTable$CircularBuffer`. Two blocks show it:
+`400000400000` adds two empty fields of 32 octets, then `3f246500` sets the table to 67 octets and adds a third.
 
 The same port serves HTTP/2 over cleartext to clients that start with its preface (prior knowledge, RFC 9113). Each
 stream's handler runs in its own coroutine on the connection's ring, and a writer coroutine sends what they write
@@ -136,11 +136,11 @@ streamed response.
 
 A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head has
 not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60
-seconds after the last response. HTTP/2 counts those 60 seconds while no handler runs and no DATA waits or goes out,
-so a request left open or a flow-control window kept shut does not hold the connection either, and a GOAWAY ends it.
-A handler takes as long as it takes, but a body that stops coming for 60 seconds while the handler waits for it is answered with 408.
-`UringConfig.sendTimeout` (60 seconds) ends a connection whose output makes no progress, as to a client that reads
-nothing, which also gives back the buffers it held.
+seconds after the last response. HTTP/2 counts those 60 seconds while no handler runs and no DATA waits or goes out, so
+a request left open or a flow-control window kept shut does not hold the connection either, and a GOAWAY ends it. A
+handler takes as long as it takes, but a body that stops coming for 60 seconds while the handler waits for it is
+answered with 408. `UringConfig.sendTimeout` (60 seconds) ends a connection whose output makes no progress, as to a
+client that reads nothing, which also gives back the buffers it held.
 
 With `TLS_CERT` and `TLS_KEY`, PEM files, the app serves HTTPS on a second port, `TLS_PORT` (8443): HTTP/2 or HTTP/1.1
 as ALPN agrees, with the same handler. TLS is the system's OpenSSL 3 (`libssl.so.3`), loaded when a server with

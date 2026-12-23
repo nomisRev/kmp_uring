@@ -26,23 +26,65 @@ final class Backend {
     private static final VarHandle INT = JAVA_INT.varHandle();
     private static final VarHandle SHORT = JAVA_SHORT.varHandle();
 
-    static byte getByte(long p) { return ALL.get(JAVA_BYTE, p); }
-    static short getShort(long p) { return ALL.get(JAVA_SHORT_UNALIGNED, p); }
-    static int getInt(long p) { return ALL.get(JAVA_INT_UNALIGNED, p); }
-    static long getLong(long p) { return ALL.get(JAVA_LONG_UNALIGNED, p); }
-    static void putByte(long p, byte v) { ALL.set(JAVA_BYTE, p, v); }
-    static void putShort(long p, short v) { ALL.set(JAVA_SHORT_UNALIGNED, p, v); }
-    static void putInt(long p, int v) { ALL.set(JAVA_INT_UNALIGNED, p, v); }
-    static void putLong(long p, long v) { ALL.set(JAVA_LONG_UNALIGNED, p, v); }
-    static int acquireInt(long p) { return (int) INT.getAcquire(ALL, p); }
-    static void releaseInt(long p, int v) { INT.setRelease(ALL, p, v); }
-    static void releaseShort(long p, short v) { SHORT.setRelease(ALL, p, v); }
+    // MemoryCheck.ON is a constant: without -During.checkMemory=true the JIT drops the checks.
+    static byte getByte(long p) {
+        if (MemoryCheck.ON) MemoryCheck.read(p, 1);
+        return ALL.get(JAVA_BYTE, p);
+    }
+    static short getShort(long p) {
+        if (MemoryCheck.ON) MemoryCheck.read(p, 2);
+        return ALL.get(JAVA_SHORT_UNALIGNED, p);
+    }
+    static int getInt(long p) {
+        if (MemoryCheck.ON) MemoryCheck.read(p, 4);
+        return ALL.get(JAVA_INT_UNALIGNED, p);
+    }
+    static long getLong(long p) {
+        if (MemoryCheck.ON) MemoryCheck.read(p, 8);
+        return ALL.get(JAVA_LONG_UNALIGNED, p);
+    }
+    static void putByte(long p, byte v) {
+        if (MemoryCheck.ON) MemoryCheck.write(p, 1);
+        ALL.set(JAVA_BYTE, p, v);
+    }
+    static void putShort(long p, short v) {
+        if (MemoryCheck.ON) MemoryCheck.write(p, 2);
+        ALL.set(JAVA_SHORT_UNALIGNED, p, v);
+    }
+    static void putInt(long p, int v) {
+        if (MemoryCheck.ON) MemoryCheck.write(p, 4);
+        ALL.set(JAVA_INT_UNALIGNED, p, v);
+    }
+    static void putLong(long p, long v) {
+        if (MemoryCheck.ON) MemoryCheck.write(p, 8);
+        ALL.set(JAVA_LONG_UNALIGNED, p, v);
+    }
+    static int acquireInt(long p) {
+        if (MemoryCheck.ON) MemoryCheck.read(p, 4);
+        return (int) INT.getAcquire(ALL, p);
+    }
+    static void releaseInt(long p, int v) {
+        if (MemoryCheck.ON) MemoryCheck.write(p, 4);
+        INT.setRelease(ALL, p, v);
+    }
+    static void releaseShort(long p, short v) {
+        if (MemoryCheck.ON) MemoryCheck.write(p, 2);
+        SHORT.setRelease(ALL, p, v);
+    }
 
-    static void copyMemory(long src, long dst, int n) { MemorySegment.copy(ALL, src, ALL, dst, n); }
+    static void copyMemory(long src, long dst, int n) {
+        if (MemoryCheck.ON) {
+            MemoryCheck.read(src, n);
+            MemoryCheck.write(dst, n);
+        }
+        MemorySegment.copy(ALL, src, ALL, dst, n);
+    }
     static void copyToNative(byte[] src, int off, long dst, int n) {
+        if (MemoryCheck.ON) MemoryCheck.write(dst, n);
         MemorySegment.copy(src, off, ALL, JAVA_BYTE, dst, n);
     }
     static void copyFromNative(long src, byte[] dst, int off, int n) {
+        if (MemoryCheck.ON) MemoryCheck.read(src, n);
         MemorySegment.copy(ALL, JAVA_BYTE, src, dst, off, n);
     }
 }

@@ -47,7 +47,10 @@ internal object Linux {
     const val SHUT_RDWR = 2L
     const val SIOCOUTQ = 0x5411L
 
+    const val PROT_NONE = 0L
     const val PROT_RW = 3L
+    const val MAP_FIXED = 0x10L
+    const val MAP_NORESERVE = 0x4000L
     const val MAP_SHARED = 1L
     const val MAP_PRIVATE = 2L
     const val MAP_ANONYMOUS = 0x20L
@@ -59,12 +62,42 @@ internal object Linux {
     }
 
     /** Anonymous, zeroed, page-aligned memory. */
-    fun allocate(size: Long): Long =
-        check(syscall6(SYS_MMAP, 0, size, PROT_RW, MAP_PRIVATE or MAP_ANONYMOUS or MAP_POPULATE, -1, 0), "mmap")
+    fun allocate(size: Long): Long {
+        if (!memoryChecked) return check(syscall6(SYS_MMAP, 0, size, PROT_RW, MAP_PRIVATE or MAP_ANONYMOUS or MAP_POPULATE, -1, 0), "mmap")
+        // Between guards that nothing maps, so that an access past either end finds no memory, the kernel's too.
+        val reserved = guarded(size)
+        val base = check(syscall6(SYS_MMAP, 0, reserved, PROT_NONE, MAP_PRIVATE or MAP_ANONYMOUS or MAP_NORESERVE, -1, 0), "mmap")
+        val address = base + GUARD
+        val rc = syscall6(SYS_MMAP, address, size, PROT_RW, MAP_PRIVATE or MAP_ANONYMOUS or MAP_POPULATE or MAP_FIXED, -1, 0)
+        if (rc < 0) syscall6(SYS_MUNMAP, base, reserved)
+        check(rc, "mmap")
+        memoryAllocated(address, size)
+        return address
+    }
 
+    /** Gives back what [allocate] gave, with its size. */
     fun free(addr: Long, size: Long) {
+        if (!memoryChecked) {
+            syscall6(SYS_MUNMAP, addr, size)
+            return
+        }
+        memoryFreed(addr, size)
+        // Its pages go, and its addresses stay taken for a while: what still points there finds no memory.
+        val reserved = guarded(size)
+        check(syscall6(SYS_MMAP, addr - GUARD, reserved, PROT_NONE, MAP_PRIVATE or MAP_ANONYMOUS or MAP_NORESERVE or MAP_FIXED, -1, 0), "mmap")
+        memoryQuarantined(addr - GUARD, reserved)
+    }
+
+    /** Unmaps what was mapped otherwise than by [allocate], as the ring's queues. */
+    fun unmap(addr: Long, size: Long) {
+        if (memoryChecked) memoryClosed(addr, size, "unmapped")
         syscall6(SYS_MUNMAP, addr, size)
     }
+
+    // A guard is a multiple of every page size, so that what it guards stays page-aligned.
+    private const val GUARD = 65536L
+
+    private fun guarded(size: Long) = GUARD + (size + GUARD - 1) / GUARD * GUARD + GUARD
 
     fun close(fd: Int) {
         syscall6(SYS_CLOSE, fd.toLong())
@@ -178,4 +211,10 @@ internal fun ioFailure(what: String, errno: Int): UringException {
 object NativeMemory {
     fun allocate(size: Long): Long = Linux.allocate(size)
     fun free(address: Long, size: Long) = Linux.free(address, size)
+
+    /**
+     * Whether this process checks its native memory: on the JVM with `-During.checkMemory=true`, for the checks. A pool
+     * then frees what it is given back, so that a use after the release is caught.
+     */
+    val checked: Boolean get() = memoryChecked
 }

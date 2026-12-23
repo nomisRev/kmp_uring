@@ -72,6 +72,16 @@ actual fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int
 }
 
 @OptIn(ObsoleteWorkersApi::class)
+internal actual val memoryChecked: Boolean = false
+internal actual inline fun memoryAllocated(address: Long, size: Long) {}
+internal actual inline fun memoryFreed(address: Long, size: Long) {}
+internal actual inline fun memoryOpened(address: Long, size: Long, what: String) {}
+internal actual inline fun memoryClosed(address: Long, size: Long, how: String) {}
+internal actual inline fun memoryUsed(address: Long, size: Long, write: Boolean) {}
+internal actual inline fun memoryPinned(address: Long, size: Long) {}
+internal actual inline fun memoryUnpinned(address: Long, size: Long) {}
+internal actual inline fun memoryQuarantined(base: Long, size: Long) {}
+
 internal actual fun startThread(name: String, block: () -> Unit) {
     val worker = Worker.start(name = name)
     val _ = worker.execute(TransferMode.SAFE, { block }) {

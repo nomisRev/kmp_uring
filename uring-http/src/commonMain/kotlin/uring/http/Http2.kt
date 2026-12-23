@@ -538,7 +538,9 @@ internal class Http2Connection(
 
     private fun dropFirstChunk(s: Http2Stream) {
         val chunk = s.chunks[s.firstChunk]
-        if (freeCount < FREE_CHUNKS) freeChunks[freeCount++] = chunk else NativeMemory.free(chunk, CHUNK.toLong())
+        // Checked memory pools none: a chunk used after it was given back is then caught.
+        if (freeCount < FREE_CHUNKS && !NativeMemory.checked) freeChunks[freeCount++] = chunk
+        else NativeMemory.free(chunk, CHUNK.toLong())
         s.firstChunk = (s.firstChunk + 1) % s.chunks.size
         s.chunkCount--
         s.readAt = 0

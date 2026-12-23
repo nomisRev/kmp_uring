@@ -528,6 +528,11 @@ class Proactor internal constructor(
     internal fun send(c: TcpConnection, address: Long, length: Int) {
         // Each send is progress: the one before it has completed.
         c.sendDeadline = deadline(sendTimeout)
+        if (memoryChecked) {
+            memoryPinned(address, length.toLong())
+            c.pinned = address
+            c.pinnedLength = length
+        }
         val sqe = ring.prepare(Uring.OP_SEND, c.fd, userData(KIND_SEND, c.slot, c.generation))
         putLong(sqe + 16, address)
         putInt(sqe + 24, length)
@@ -536,8 +541,9 @@ class Proactor internal constructor(
 
     internal fun takeWriteBuffer(): Long = writeBuffers.removeFirstOrNull() ?: Linux.allocate(config.writeBufferSize.toLong())
 
+    // Checked memory pools none: a buffer used after it was given back is then caught.
     internal fun giveWriteBuffer(address: Long, size: Int) {
-        if (size == config.writeBufferSize && writeBuffers.size < 1024) writeBuffers.addLast(address)
+        if (size == config.writeBufferSize && writeBuffers.size < 1024 && !memoryChecked) writeBuffers.addLast(address)
         else Linux.free(address, size.toLong())
     }
 
@@ -653,7 +659,7 @@ class Proactor internal constructor(
                 val selected = flags and Uring.CQE_F_BUFFER != 0
                 val id = flags ushr Uring.CQE_BUFFER_SHIFT
                 if (selected) {
-                    buffers.selected()
+                    buffers.selected(id, res)
                     if (c == null || c.done || res <= 0) buffers.recycle(id)
                 }
                 if (c == null) return
@@ -678,6 +684,7 @@ class Proactor internal constructor(
             }
             KIND_SEND -> {
                 val c = connections.getOrNull(slot)?.takeIf { it.generation == generation } ?: return
+                if (memoryChecked) memoryUnpinned(c.pinned, c.pinnedLength.toLong())
                 c.sent(res)
                 if (c.endsAfterSend && !c.sending) {
                     c.endsAfterSend = false

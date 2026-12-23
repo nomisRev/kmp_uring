@@ -2,7 +2,7 @@
 # Coverage-guided fuzzing with Jazzer (github.com/CodeIntelligenceTesting/jazzer) of what reads a client's bytes:
 # request heads, chunk and field lines, and HPACK blocks against the JDK's decoder, parsed directly with each read of
 # native memory checked against the input; and HTTP/1.1 and HTTP/2 connections to a server on loopback, which must not
-# fail, hang, or send what the client did not allow. The targets are in uring-http/src/jvmTest/kotlin/uring/http/fuzz.
+# fail, hang, or send what the client did not allow, and whose memory is checked (-During.checkMemory=true). The targets are in uring-http/src/jvmTest/kotlin/uring/http/fuzz.
 # They run at once in one container for FUZZ_TIME seconds, 300 by default; FUZZ chooses them. Corpora
 # stay in build/fuzz/corpus for the next run, and an input that fails is kept in build/fuzz/findings with a Java
 # reproducer. Run after :uring-http:linuxChecksJar, :uring-http:fuzzHooksJar and :uring-app:jvmFatJar.
@@ -36,8 +36,9 @@ docker run --rm --network none --security-opt seccomp=unconfined -e "TARGETS=$ta
   -e "VERSION=$VERSION" -v "$PWD/$dir:/fuzz" -v "$PWD/uring-http/build/libs:/checks:ro" \
   -v "$PWD/uring-app/build/libs:/app:ro" eclipse-temurin:25-jdk bash -c '
     for target in $TARGETS; do
+      case $target in Http1Fuzz|Http2Fuzz) checked=-During.checkMemory=true ;; *) checked= ;; esac
       {
-        timeout -s KILL $((TIME + 180)) java -Xmx1g -XX:-OmitStackTraceInFastThrow -XX:+EnableDynamicAgentLoading --enable-native-access=ALL-UNNAMED \
+        timeout -s KILL $((TIME + 180)) java $checked -Xmx1g -XX:-OmitStackTraceInFastThrow -XX:+EnableDynamicAgentLoading --enable-native-access=ALL-UNNAMED \
           --add-opens java.net.http/jdk.internal.net.http.hpack=ALL-UNNAMED \
           -cp "/fuzz/jazzer-$VERSION/jazzer_standalone.jar:/checks/uring-http-fuzz-hooks.jar:/checks/uring-http-linux-checks.jar:/app/uring-app-all.jar" \
           com.code_intelligence.jazzer.Jazzer --target_class="uring.http.fuzz.$target" \
@@ -57,7 +58,7 @@ for target in $targets; do
   else
     status=1
     echo "$target failed (exit $(cat "$dir/$target.status" 2>/dev/null || echo none)), see $dir/$target.log:"
-    grep -A 30 -m 1 "== Java Exception\|ERROR: libFuzzer\|Exception in thread\|ALARM: working on the last Unit" \
+    grep -A 30 -m 1 "== Java Exception\|ERROR: libFuzzer\|Exception in thread\|ALARM: working on the last Unit\|^uring memory check" \
       "$dir/$target.log" || tail -20 "$dir/$target.log"
   fi
 done

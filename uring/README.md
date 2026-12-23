@@ -30,8 +30,8 @@ fat JAR sets the equivalent manifest attribute.
   kotlinx.coroutines' own timer takes them, and they resume on the proactor all the same.
   Connections take none.
 * A received address expires at `release()`. A write reservation lasts until the
-  next write operation. Commit at most the reserved length. Raw addresses are unsafe
-  and cannot be checked after they escape.
+  next write operation. Commit at most the reserved length. Raw addresses are unsafe,
+  and are checked only with checked memory (below).
 * Cancelled reads can be retried. Queued bytes are delivered before EOF or a receive
   failure. A successful [multishot CQE](https://man7.org/linux/man-pages/man3/io_uring_prep_recv_multishot.3.html)
   without MORE requires another receive. Buffer exhaustion waits for recycled buffers.
@@ -153,7 +153,8 @@ SERVERS_TO_RUN="uring-jvm uring-native" bench/run.sh
 ```
 
 The checks boot the packaged code on Java 22 and 25; `.github/workflows/x86-64.yml` runs them,
-`edge.sh` and `h2spec.sh` on x86-64 too. They cover CQ pressure, overlapping copies, bind
+`edge.sh` and `h2spec.sh` on x86-64 too. They run with checked memory as well, and so do the
+fuzzers that connect to a server (`scripts/fuzz.sh`). They cover CQ pressure, overlapping copies, bind
 failure, timeout cancellation, a stalled send, two receive buffers, dispatcher handoff,
 cancellation after a queued resume, graceful drain, escalation to cancellation, suspending
 finalizers, restart, `start` on a taken port, `stop` with its grace period and timeout, clients
@@ -190,6 +191,18 @@ two rings, also from a handler and from files that do not load, a stop during a 
 what `start` says about a missing library, chain or matching key. HTTPS checks run the JDK's
 HTTP client over HTTP/2 and HTTP/1.1: many streams, large bodies, uploads with a length and
 without, at once and above the limit, HEAD and a graceful stop.
+
+With `-During.checkMemory=true` the JVM checks native memory (`MemoryCheck`). Each read, write
+and copy, and each range handed to the kernel or OpenSSL, must lie within memory the code has:
+an allocation until its free, a receive buffer from the completion that fills it until its
+recycle, and only for the bytes received, and memory OpenSSL lends while the code reads it.
+Allocations lie between guards that nothing maps, freed ones keep their addresses for a
+while without their pages, and the pools free what they are given back, so that an access past
+an end, or after a release or a free, finds no memory. What a send reads may be neither written
+nor freed until it completes. A violation prints what it found, with the stack, and halts the
+process with status 66, as nothing could catch it then. `scripts/check-uring.sh` runs each
+suite this way on Java 25, and `MemoryCheckProbe` makes each misuse once, to see it caught.
+Native code is the same common code and is not checked: Kotlin/Native has no such hook.
 
 On Linux ARM64 with Temurin 25, the plaintext probe measured approximately 376
 bytes per request at the original revision (67dcf9f), 200 before the coroutine

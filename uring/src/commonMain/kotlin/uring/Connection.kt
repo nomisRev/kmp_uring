@@ -92,6 +92,10 @@ class TcpConnection internal constructor(
     // The handler ended during a background send: the connection ends once it is sent (see finish).
     internal var endsAfterSend = false
 
+    // With checked memory, what the send under way reads.
+    internal var pinned = 0L
+    internal var pinnedLength = 0
+
     internal var tls: TlsSession? = null
 
     /** The connection is TLS: its handshake is done. */

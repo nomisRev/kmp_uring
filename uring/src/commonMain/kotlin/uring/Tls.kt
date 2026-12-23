@@ -129,6 +129,7 @@ private fun openSslErrors(): String {
         while (true) {
             val error = LibSsl.ERR_get_error()
             if (error == 0L) break
+            if (memoryChecked) memoryUsed(buffer, 256, write = true)
             LibSsl.ERR_error_string_n(error, buffer, 256)
             var n = 0
             while (n < 256 && getByte(buffer + n) != 0.toByte()) n++
@@ -248,6 +249,19 @@ internal class TlsContext private constructor(
  * [inputLength] bytes at [input] (RFC 7301, 3.2). It must not throw: it runs inside OpenSSL.
  */
 internal fun selectProtocol(out: Long, outLength: Long, input: Long, inputLength: Int, arg: Long): Int {
+    if (!memoryChecked) return select(out, outLength, input, inputLength, arg)
+    // OpenSSL lends the client's list and the two results for the call.
+    memoryOpened(input, inputLength.toLong(), "the protocols the client offers")
+    memoryOpened(out, 8, "OpenSSL's result")
+    memoryOpened(outLength, 1, "OpenSSL's result length")
+    val result = select(out, outLength, input, inputLength, arg)
+    memoryClosed(input, inputLength.toLong(), "OpenSSL's")
+    memoryClosed(out, 8, "OpenSSL's")
+    memoryClosed(outLength, 1, "OpenSSL's")
+    return result
+}
+
+private fun select(out: Long, outLength: Long, input: Long, inputLength: Int, arg: Long): Int {
     var server = arg
     while (true) {
         val length = getByte(server).toInt() and 0xFF
@@ -331,6 +345,7 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
 
     fun absorb(address: Long, length: Int) {
         if (inputEnded) return
+        if (memoryChecked) memoryUsed(address, length.toLong(), write = false)
         if (LibSsl.BIO_write(rbio, address, length) != length) fail("BIO_write")
     }
 
@@ -345,9 +360,15 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
             val out = proactor.tlsScratch
             putLong(out, 0)
             putInt(out + 8, 0)
+            if (memoryChecked) memoryUsed(out, 12, write = true)
             LibSsl.SSL_get0_alpn_selected(ssl, out, out + 8)
             val data = getLong(out)
-            if (data != 0L) protocol = context.protocolOf(data, getInt(out + 8))
+            if (data != 0L) {
+                val length = getInt(out + 8)
+                if (memoryChecked) memoryOpened(data, length.toLong(), "the protocol OpenSSL chose")
+                protocol = context.protocolOf(data, length)
+                if (memoryChecked) memoryClosed(data, length.toLong(), "OpenSSL's")
+            }
             return HANDSHAKE_DONE
         }
         val error = LibSsl.SSL_get_error(ssl, result)
@@ -364,6 +385,7 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
             plainCapacity = proactor.writeBufferSize
         }
         LibSsl.ERR_clear_error()
+        if (memoryChecked) memoryUsed(plain, plainCapacity.toLong(), write = true)
         val n = LibSsl.SSL_read(ssl, plain, plainCapacity)
         if (n > 0) {
             plainLength = n
@@ -392,6 +414,7 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
     /** Encrypts all [length] bytes at [address] into the BIO; [TlsException] when OpenSSL cannot. */
     fun encrypt(address: Long, length: Int) {
         LibSsl.ERR_clear_error()
+        if (memoryChecked) memoryUsed(address, length.toLong(), write = false)
         if (LibSsl.SSL_write(ssl, address, length) != length) throw TlsException("SSL_write failed: ${openSslErrors()}")
     }
 
@@ -421,6 +444,7 @@ internal class TlsSession(private val context: TlsContext, private val proactor:
                 cipher = bigger
                 cipherCapacity = capacity
             }
+            if (memoryChecked) memoryUsed(cipher + cipherLength, pending.toLong(), write = true)
             check(LibSsl.BIO_read(wbio, cipher + cipherLength, pending) == pending)
             cipherLength += pending
         }

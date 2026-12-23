@@ -53,6 +53,8 @@ jobs:
       fail-fast: false
       matrix:
         jdk: [22, 25]
+        # Checked memory: each access to native memory must lie in memory the code has (MemoryCheck).
+        memory: [plain, checked]
         suite:
           - uring:uring.LinuxChecksKt
           - uring:uring.TlsChecksKt
@@ -68,12 +70,38 @@ jobs:
       - run: |
           suite='${{ matrix.suite }}'
           module=${suite%%:*}
+          checked=; [ '${{ matrix.memory }}' = checked ] && checked=-During.checkMemory=true
           start=$(date +%s)
           docker run --rm --network none --ulimit nofile=400:400 --security-opt seccomp=unconfined \
             -v "$PWD/$module/build/libs:/checks:ro" -v "$PWD/uring-app/build/libs:/app:ro" \
-            eclipse-temurin:${{ matrix.jdk }}-jre timeout 120 java --enable-native-access=ALL-UNNAMED \
+            eclipse-temurin:${{ matrix.jdk }}-jre timeout 120 java $checked --enable-native-access=ALL-UNNAMED \
             -cp "/checks/$module-linux-checks.jar:/app/uring-app-all.jar" "${suite#*:}"
           echo "took $(( $(date +%s) - start )) s"
+
+  # Checked memory catches each misuse that the probe makes: it halts with 66 and says what it found.
+  memory-probe:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: |
+          status=0
+          for misuse in use-after-free past-the-end wrong-free chunk-after-release past-the-chunk write-during-send; do
+            code=0
+            out=$(docker run --rm --network none --security-opt seccomp=unconfined \
+              -v "$PWD/uring/build/libs:/checks:ro" -v "$PWD/uring-app/build/libs:/app:ro" \
+              eclipse-temurin:25-jre timeout 60 java -During.checkMemory=true --enable-native-access=ALL-UNNAMED \
+              -cp "/checks/uring-linux-checks.jar:/app/uring-app-all.jar" uring.MemoryCheckProbeKt "$misuse" 2>&1) || code=$?
+            if [ "$code" = 66 ] && grep -q "^uring memory check: " <<< "$out"; then
+              echo "caught $misuse: $(grep -m1 "^uring memory check: " <<< "$out" | cut -c21-)"
+            else
+              echo "missed $misuse (exit $code):"; echo "$out"; status=1
+            fi
+          done
+          exit $status
 
   edge:
     needs: build

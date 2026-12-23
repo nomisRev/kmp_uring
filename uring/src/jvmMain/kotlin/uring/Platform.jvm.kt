@@ -28,6 +28,20 @@ actual fun copyToNative(src: ByteArray, srcOffset: Int, dst: Long, length: Int) 
 actual fun copyFromNative(src: Long, dst: ByteArray, dstOffset: Int, length: Int) =
     Backend.copyFromNative(src, dst, dstOffset, length)
 
+internal actual val memoryChecked: Boolean = MemoryCheck.ON
+internal actual fun memoryAllocated(address: Long, size: Long) = MemoryCheck.allocated(address, size)
+internal actual fun memoryFreed(address: Long, size: Long) = MemoryCheck.freed(address, size)
+internal actual fun memoryOpened(address: Long, size: Long, what: String) = MemoryCheck.opened(address, size, what)
+internal actual fun memoryClosed(address: Long, size: Long, how: String) = MemoryCheck.closed(address, size, how)
+internal actual fun memoryUsed(address: Long, size: Long, write: Boolean) =
+    if (write) MemoryCheck.write(address, size) else MemoryCheck.read(address, size)
+internal actual fun memoryPinned(address: Long, size: Long) = MemoryCheck.pin(address, size)
+internal actual fun memoryUnpinned(address: Long, size: Long) = MemoryCheck.unpin(address, size)
+internal actual fun memoryQuarantined(base: Long, size: Long) {
+    val unmapped = MemoryCheck.quarantine(base, size) ?: return
+    syscall6(Linux.SYS_MUNMAP, unmapped[0], unmapped[1])
+}
+
 internal actual fun startThread(name: String, block: () -> Unit) = Thread(block, name).start()
 
 private val proactorOfThread = ThreadLocal<Proactor?>()
