@@ -32,13 +32,14 @@ import kotlin.system.exitProcess
 // (10.5) and of the CVEs since: rapid reset, MadeYouReset, CONTINUATION, empty frames and an HPACK bomb. While each
 // runs, a client asks for /plaintext every 100 ms on a new connection, in cleartext and over TLS, and the server's
 // resident memory and file descriptors are sampled. An attack fails when a probe fails or waits for longer than a
-// second, when the server's memory grows by more than the attack allows, when its file descriptors are not back after
-// the attack, or when the server does not answer it as it should. Later arguments name the attacks to run.
+// second (PROBE_MILLIS), when the server's memory grows by more than the attack allows, when its file descriptors are
+// not back after the attack, or when the server does not answer it as it should. Later arguments name the attacks to
+// run.
 
 private const val HOST = "127.0.0.1"
 private const val CLEAR = 8080
 private const val SECURE = 8443
-private const val SLOWEST_PROBE_MILLIS = 1000L
+private val SLOWEST_PROBE_MILLIS = System.getenv("PROBE_MILLIS")?.toLong() ?: 1000L
 
 private const val DATA = 0
 private const val HEADERS = 1
@@ -115,7 +116,7 @@ fun main(args: Array<String>) {
 }
 
 // Added to every bound: what a heap that is not touched at start grows by once, in MiB. Kotlin/Native's grows by up to
-// some 150 MiB under the first attack that makes many coroutines, and not again in the rounds after (ATTACK_ROUNDS).
+// some 200 MiB under the first attack that makes many coroutines, and not again in the rounds after (ATTACK_ROUNDS).
 private val HEAP_SLACK_KIB = (System.getenv("HEAP_SLACK_MIB")?.toLong() ?: 0) shl 10
 
 private class Attack(val name: String) {
@@ -286,15 +287,17 @@ private fun Attack.madeYouReset() {
 private fun Attack.unread(frames: () -> (Int) -> ByteArray, h2: Boolean = true) {
     bound = 64 * 2048L
     val connections = 64
-    val counts = flood(frames, connections, read = false, receiveBuffer = 4096, h2 = h2)
-    val ended = counts.connects.get() - connections
-    notes.add("the connections sent ${counts.firstHalf shr 20} MiB in the first 5 s, ${counts.secondHalf shr 20} MiB in the last 5 s; " +
-        "one sent ${counts.mostSent.get() shr 20} MiB at most; ${if (ended == 0) "none" else "$ended"} ended by the server")
     // The server stops reading a connection once its output waits, or ends it. Then what the connection sent fits in the
     // kernel's buffers (tcp_rmem's 32 MiB at most for the server, tcp_wmem's 4 MiB for the client) and what the server
-    // read before: nothing more is sent once they are full.
+    // read before: nothing more is sent once they are full. A slow attacker takes longer to fill them: up to 30 s.
+    fun Counts.settled() = connects.get() > connections || lastFive <= beforeLastFive / 10
+    val counts = flood(frames, connections, read = false, receiveBuffer = 4096, h2 = h2, longest = 30) { it.settled() }
+    val ended = counts.connects.get() - connections
+    val took = counts.samples.size / 2
+    notes.add("the connections sent ${counts.beforeLastFive shr 20} MiB in the first ${took - 5} s, ${counts.lastFive shr 20} MiB in the last 5 s; " +
+        "one sent ${counts.mostSent.get() shr 20} MiB at most; ${if (ended == 0) "none" else "$ended"} ended by the server")
     if (counts.mostSent.get() > 64L shl 20) fail("a connection sent ${counts.mostSent.get() shr 20} MiB: the server does not stop reading")
-    if (ended == 0 && counts.secondHalf > counts.firstHalf / 10) fail("the server still reads: ${counts.secondHalf shr 20} MiB in the last 5 s")
+    if (!counts.settled()) fail("the server still reads: ${counts.lastFive shr 20} MiB in the last 5 s of $took")
 }
 
 // A request whose body or header block goes on with empty frames (CVE-2019-9518).
@@ -439,8 +442,10 @@ private class Counts {
     val sent = AtomicLong()
     val connects = AtomicInteger()
     val mostSent = AtomicLong()
-    var firstHalf = 0L
-    var secondHalf = 0L
+    // What had been sent in all, every 500 ms.
+    val samples = ArrayList<Long>()
+    val beforeLastFive: Long get() = samples.getOrElse(samples.size - 11) { 0 }
+    val lastFive: Long get() = (samples.lastOrNull() ?: 0) - beforeLastFive
     val ends = AtomicInteger()
     val goAwaySample = AtomicReference<String>()
 
@@ -455,9 +460,9 @@ private class Counts {
     }
 }
 
-// Sends what [frames] gives for 0, 1, 2... on [connections] connections for 10 s, after [setup], and reads what the
-// server sends if [read]. Each connection has its own [frames], whose arrays it may change. A connection that ends is
-// opened again.
+// Sends what [frames] gives for 0, 1, 2... on [connections] connections for 10 s, and then until [settled], up to
+// [longest] s, after [setup], and reads what the server sends if [read]. Each connection has its own [frames], whose
+// arrays it may change. A connection that ends is opened again.
 private fun Attack.flood(
     frames: () -> (Int) -> ByteArray,
     connections: Int = 16,
@@ -465,6 +470,8 @@ private fun Attack.flood(
     receiveBuffer: Int = 0,
     h2: Boolean = true,
     setup: ByteArray = ByteArray(0),
+    longest: Int = 10,
+    settled: (Counts) -> Boolean = { true },
 ): Counts {
     val counts = Counts()
     val running = AtomicBoolean(true)
@@ -510,12 +517,11 @@ private fun Attack.flood(
             }
         }
     }
-    repeat(20) {
+    while (counts.samples.size < 20 || counts.samples.size < 2 * longest && !settled(counts)) {
         Thread.sleep(500)
         sample()
-        if (it == 9) counts.firstHalf = counts.sent.get()
+        counts.samples.add(counts.sent.get())
     }
-    counts.secondHalf = counts.sent.get() - counts.firstHalf
     running.set(false)
     sockets.forEach { it.close() }
     threads.forEach { it.join() }

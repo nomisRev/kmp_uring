@@ -131,7 +131,8 @@ jobs:
           SERVER_CPUS=0-$(( half - 1 )) CLIENT_CPUS=$half-$(( 2 * half - 1 )) ROUNDS=3 SECONDS_EACH=5 scripts/soak.sh
 
   # Every attack of attack.sh, on a runner for each server, with half the runner's CPUs for the server and half for the
-  # attacks. The JVM's also with checked memory.
+  # attacks. The JVM's also with checked memory. The server's four rings share two CPUs there with the JVM's threads and
+  # kotlinx.coroutines' timer, so a probe may wait for 3 s there, not 1 s as with four CPUs for the server.
   attacks:
     needs: build
     runs-on: ubuntu-24.04
@@ -153,7 +154,7 @@ jobs:
       - run: docker build -q -t uring-bench bench
       - run: |
           half=$(( $(nproc) / 2 ))
-          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' SERVER_CPUS=0-$(( half - 1 )) \
+          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' PROBE_MILLIS=3000 SERVER_CPUS=0-$(( half - 1 )) \
             CLIENT_CPUS=$half-$(( 2 * half - 1 )) scripts/attack.sh
 
   fuzz:

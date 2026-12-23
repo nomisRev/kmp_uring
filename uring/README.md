@@ -41,7 +41,9 @@ fat JAR sets the equivalent manifest attribute.
   memory of its own, which stays where it is until `release()` frees it.
 * Cancelling a flush aborts the connection. A prefix might have reached the peer.
   The output mapping and descriptor stay owned until the terminal send and receive
-  completions arrive. Retry a partial send only while its writer is active.
+  completions arrive. Retry a partial send only while its writer is active. Once a flush
+  has gone out, the write buffer goes back to the ring's pool, so a connection that waits
+  holds none of its own.
 * `Server.start()` returns when the server listens, with `Server.port` as the port it got
   (`port = 0` asks for any free one, the same for all rings). It throws when a ring cannot
   be set up, or when the port stays taken for a second. The kernel closes the listener of a
@@ -90,7 +92,8 @@ handshake and reads and writes plaintext, and `applicationProtocol` says what AL
 Serve cleartext with a second server on another port. OpenSSL 3 is loaded at the first such
 start, by name (`TlsConfig.library`, `libssl.so.3`), and one process uses one library. A
 start throws when the library, the certificate chain or the key does not load. Each
-connection has an SSL object and two memory BIOs: what the ring receives goes into OpenSSL,
+connection has an SSL object and two memory BIOs, made when its first bytes arrive: OpenSSL's
+some 40 KiB are not spent on a connection that sends nothing. What the ring receives goes into OpenSSL,
 plaintext comes out into a pool buffer, and records go out from a buffer of their own, so
 TLS needs no system call of its own. What OpenSSL writes on a read, as an alert, is sent even
 when the handler writes nothing, and when the read failed and ended the handler: the connection
@@ -101,8 +104,8 @@ sessions with tickets. A peer that breaks the protocol throws `TlsException`, a
 `PeerGoneException`, which is not reported. A connection whose handshake has not ended after
 `TlsConfig.handshakeTimeout` (10 seconds) is closed without a word: the handler never starts.
 `Server.reloadCertificate()` loads the chain and key again from the same files, as after a renewal,
-and returns once every ring makes its new handshakes with them. Connections made before keep
-theirs, files that do not load leave the server with what it had, and sessions from before do not
+and returns once every ring makes its new handshakes with them, also on connections accepted
+before that had sent nothing yet. Connections made before keep theirs, files that do not load leave the server with what it had, and sessions from before do not
 resume: the new context has ticket keys of its own.
 
 ## Running suspend handlers
