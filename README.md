@@ -96,6 +96,39 @@ file descriptors at rest stayed the same, and from the second round to the last 
 without a violation. Most of what Native holds at rest is its receive buffers, mapped at start: 32 MiB a ring, and the
 app runs eight. CI runs three rounds of 5 s.
 
+`scripts/attack.sh` attacks a server with what costs an attacker little, while a client asks for /plaintext every 100
+ms on a new connection, in cleartext and over TLS. 10,000 connections send nothing, in cleartext or over TLS, or a
+request and then nothing, over HTTP/1.1 or HTTP/2, or half a frame, or a byte a second (slowloris); 5,000 leave a TLS
+handshake half done; 1,000 open 100 streams at once and wait. Then 64 connections at a time for 10 s send rapid reset
+(CVE-2023-44487), to handlers that answer and to handlers that wait, MadeYouReset (CVE-2025-8671), floods of PING,
+SETTINGS, requests and requests the server resets, none of whose answers they read (CVE-2019-9512, 9514 and 9515), an
+HTTP/1.1 pipeline they do not read, empty DATA and CONTINUATION frames (CVE-2019-9518), CONTINUATION past 64 KiB
+(CVE-2024-27316) and an HPACK bomb. Each probe must be answered within a second, the server's memory must stay within
+the attack's bound, and its file descriptors must be as they were. Six things were fixed for it:
+
+- A connection kept its write buffer of 16 KiB after its response. The buffer now goes back to the ring's pool after
+  each flush.
+- OpenSSL's SSL object, some 44 KiB, was made at accept. It now waits for the first bytes, so a silent TLS connection
+  costs 1 KiB at most.
+- An HTTP/2 connection with half a frame cost 49 KiB: the carry of a split frame took the 16 KiB of the largest at
+  once, and the list for discarded fields was made up front. The carry now starts at a page and grows, the list waits
+  for a use, and the connection costs 4 KiB on the JVM.
+- After a burst of 100 streams, an idle HTTP/2 connection kept their header lists, 1.2 MiB. It now keeps four.
+- A client that sent PING or SETTINGS without reading held some 2.6 MiB of acknowledgements for the minute of the send
+  timeout, then read and dropped gigabytes in the linger. The output that waits for a client is now 256 KiB at most.
+  Past 10,000 control frames in it, Go's limit too, the connection ends with GOAWAY ENHANCE_YOUR_CALM and no linger.
+- The reader of a flooded connection handled 16 chunks in a turn of its ring, and the probes waited for up to 2.2 s.
+  It now lets the ring's others go every four chunks.
+
+With 4 rings on 4 CPUs, the slowest probe waited 478 ms, behind 100,000 requests at once, and most under 60 ms. A
+silent connection costs 2 to 3 KiB, an idle HTTP/2 one 8.6 KiB on the JVM and 16 KiB on Native, a half-done TLS
+handshake 24 KiB. Kotlin/Native's heap starts small and grows once, by up to some 200 MiB, under the first attack that
+makes many coroutines, so a native server's bounds take 192 MiB more. `ATTACK_ROUNDS` runs each attack that many times
+on the same server: the heap grows in the first round only. uring-native answers rapid reset at a tenth of the JVM's
+rate, 6 million requests against 63 million in 10 s. CI runs every attack on each server, and on the JVM's with
+checked memory. There four rings share two CPUs with the JVM's threads, and a probe may wait for 3 s, 5 s with checked
+memory.
+
 The same port serves HTTP/2 over cleartext to clients that start with its preface (prior knowledge, RFC 9113). Each
 stream's handler runs in its own coroutine on the connection's ring, and a writer coroutine sends what they write
 within the flow-control windows. HPACK (RFC 7541) decodes into native memory; responses are encoded without the
@@ -129,8 +162,8 @@ A handler answers with `response.respond(status, contentType, body)`, or streams
 which goes out on `body.flush()` and whenever 64 KiB waits, and the response ends when the block returns. Without a
 length, HTTP/1.1 sends chunks (RFC 9112, 7.1), HTTP/1.0 closes the connection after the body, and HTTP/2 sends DATA as
 the flow-control windows let it, the handler waiting for them, as for at most 256 KiB queued on the connection.
-`respond` over HTTP/2 waits for those 256 KiB too, and HTTP/1.1 sends the responses to pipelined requests whenever 64 KiB
-of them waits, so that neither holds the responses to many requests at once. The `contentType` is a field value, and
+`respond` over HTTP/2 waits for those 256 KiB too, and HTTP/1.1 sends the responses to pipelined requests whenever 64
+KiB of them waits, so that neither holds the responses to many requests at once. The `contentType` is a field value, and
 one with a CR, LF or NUL throws.
 `body.trailers(fields)` ends the body with trailer fields: in the last chunk over HTTP/1.1, in a HEADERS frame over
 HTTP/2. HTTP/1.1 has no trailers after a body of a length, and drops them. A write past the Content-Length throws, and
@@ -177,8 +210,8 @@ Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does) a
 below are for arm64. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds: `scripts/servers.sh` runs the
 binaries of the machine's architecture. Docker on an arm64 Mac runs x86-64 through Rosetta, which has no io_uring, so
 `.github/workflows/x86-64.yml` runs the checks, `edge.sh`, `h2spec.sh`, `h1spec.sh`, `hpack-test-case.sh`, a short
-`soak.sh` and each fuzz target on GitHub's x86-64 runners: two minutes a target after a push, 15 after one whose message
-says `[long fuzz]`.
+`soak.sh`, `attack.sh` and each fuzz target on GitHub's x86-64 runners: two minutes a target after a push, 15 after one
+whose message says `[long fuzz]`.
 
 ```sh
 scripts/fetch-kron.sh

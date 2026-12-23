@@ -132,7 +132,8 @@ jobs:
 
   # Every attack of attack.sh, on a runner for each server, with half the runner's CPUs for the server and half for the
   # attacks. The JVM's also with checked memory. The server's four rings share two CPUs there with the JVM's threads and
-  # kotlinx.coroutines' timer, so a probe may wait for 3 s there, not 1 s as with four CPUs for the server.
+  # kotlinx.coroutines' timer, so a probe may wait for 3 s there, not 1 s as with four CPUs for the server, and for 5 s
+  # with checked memory, which pools nothing and checks each access.
   attacks:
     needs: build
     runs-on: ubuntu-24.04
@@ -142,9 +143,12 @@ jobs:
       matrix:
         include:
           - server: uring-native
+            probe: 3000
           - server: uring-jvm
+            probe: 3000
           - server: uring-jvm
             checked: -During.checkMemory=true
+            probe: 5000
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -154,7 +158,7 @@ jobs:
       - run: docker build -q -t uring-bench bench
       - run: |
           half=$(( $(nproc) / 2 ))
-          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' PROBE_MILLIS=3000 SERVER_CPUS=0-$(( half - 1 )) \
+          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' PROBE_MILLIS=${{ matrix.probe }} SERVER_CPUS=0-$(( half - 1 )) \
             CLIENT_CPUS=$half-$(( 2 * half - 1 )) scripts/attack.sh
 
   fuzz:
