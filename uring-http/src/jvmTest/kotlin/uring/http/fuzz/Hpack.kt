@@ -33,6 +33,8 @@ object HpackFuzz {
             copyToNative(bytes, 0, input, n)
             val valid = within(input, n) { ours.decode(input, n, fields) }
             val expected = theirs.decode(bytes, n)
+            // The JDK's table broke, and its decoder cannot go on: see [JdkDecoder.broken].
+            if (theirs.broken) return
             if (valid != (expected != null)) {
                 if (!valid && stricter(bytes, n) != null) return
                 throw AssertionError(
@@ -144,6 +146,19 @@ internal class JdkDecoder {
     var refusal: Throwable? = null
         private set
 
+    /**
+     * Whether the JDK's decoder failed on its own fault, not the block's. Its `SimpleHeaderTable` shrinks its ring of
+     * entries to as many as fit in the new size at the least, `size / 32`: when a size update leaves room for just the
+     * entries it holds, the ring is full, its tail is left one past its end, and the next entry the block adds after
+     * evicting (4.4) is put there, out of its bounds. A valid block, such as two entries of 32 octets, a size update to
+     * 67 and an entry of 36, fails with ArrayIndexOutOfBoundsException.
+     */
+    val broken: Boolean
+        get() = refusal.let {
+            it is IndexOutOfBoundsException &&
+                it.stackTrace.firstOrNull()?.className == "jdk.internal.net.http.hpack.SimpleHeaderTable\$CircularBuffer"
+        }
+
     private val callback = Proxy.newProxyInstance(JdkDecoder::class.java.classLoader, arrayOf(CALLBACK)) { proxy, method, args ->
         when {
             method.name == "onDecoded" && method.parameterCount == 2 -> {
@@ -161,6 +176,7 @@ internal class JdkDecoder {
     /** The fields of the block, or null when the JDK's decoder refuses it, as it then does all after it. */
     fun decode(bytes: ByteArray, n: Int): List<Pair<String, String>>? {
         fields = ArrayList()
+        refusal = null
         return try {
             DECODE.invoke(decoder, ByteBuffer.wrap(bytes, 0, n), true, callback)
             fields

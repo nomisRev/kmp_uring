@@ -413,6 +413,9 @@ private fun bodies() {
         listOf(chunked + "-5\r\nhello\r\n0\r\n\r\n") to "400",
         listOf(chunked + "\r\nhello\r\n0\r\n\r\n") to "400",
         listOf(chunked + "1".repeat(20) + "\r\n") to "400",
+        // 2^60 is the largest size taken, and too large here; one more is no size.
+        listOf(chunked + "1000000000000000\r\n") to "413",
+        listOf(chunked + "1000000000000001\r\n") to "400",
         listOf(chunked + "0\r\nT v\r\n\r\n") to "400",
         listOf(chunked + "0\r\nT: v\n\r\n") to "400",
         listOf(chunked + "0\r\nT: " + "v".repeat(9000) + "\r\n\r\n") to "431",

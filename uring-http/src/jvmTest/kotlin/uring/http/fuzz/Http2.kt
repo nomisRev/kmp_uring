@@ -45,6 +45,7 @@ private class Http2Client(private val data: FuzzedDataProvider) {
     private val out = ByteArrayOutputStream()
     private var nextId = 1
     private val opened = LinkedHashSet<Int>()
+    private val log = StringBuilder()
 
     // The most the client let the server send: on a stream, the largest initial window it set and what it added to the
     // stream's window; on the connection, its first window and what it added. And the largest frame it allowed.
@@ -82,6 +83,8 @@ private class Http2Client(private val data: FuzzedDataProvider) {
     private fun bytes(n: Int) = data.consumeBytes(n).copyOf(n)
 
     private fun frame(type: Int, flags: Int, id: Int, payload: ByteArray) {
+        track(type, flags, id, payload)
+        if (log.length < 2000) log.append("${frameName(type)}($flags) $id [${payload.size}], ")
         out.write(payload.size ushr 16)
         out.write(payload.size ushr 8)
         out.write(payload.size)
@@ -91,11 +94,28 @@ private class Http2Client(private val data: FuzzedDataProvider) {
         out.write(payload)
     }
 
+    // What a frame lets the server do, at the most: open the stream to a response, and send more in a window or a
+    // frame. Taken from every frame the client sends, whether the server accepts the frame or not.
+    private fun track(type: Int, flags: Int, id: Int, payload: ByteArray) {
+        when (type) {
+            HEADERS -> opened += id
+            SETTINGS -> if (flags and ACK == 0) for (i in 0 until payload.size / 6) {
+                val setting = u8(payload, 6 * i) shl 8 or u8(payload, 6 * i + 1)
+                val value = int31(payload, 6 * i + 2).toLong() + if (u8(payload, 6 * i + 2) >= 0x80) 1L shl 31 else 0
+                if (setting == 4 && value <= Int.MAX_VALUE) maxInitial = maxOf(maxInitial, value)
+                if (setting == 5 && value in 16384..(1L shl 24) - 1) maxFrame = maxOf(maxFrame, value.toInt())
+            }
+            WINDOW_UPDATE -> if (payload.size >= 4) {
+                val increment = int31(payload, 0).toLong()
+                if (id == 0) connectionCredit += increment else streamCredit.merge(id, increment, Long::plus)
+            }
+        }
+    }
+
     private fun raw() = frame(data.consumeInt(0, 255), data.consumeInt(0, 255), stream(), bytes(data.consumeInt(0, 64)))
 
     private fun request() {
         val id = if (data.consumeInt(0, 3) == 0) stream() else nextId.also { nextId += 2 }
-        opened += id
         val block = if (data.consumeInt(0, 7) == 0) bytes(data.consumeInt(0, 64)) else block(request = true)
         headers(id, block, endStream = data.consumeBoolean())
     }
@@ -152,7 +172,6 @@ private class Http2Client(private val data: FuzzedDataProvider) {
             4 -> Int.MAX_VALUE
             else -> data.consumeInt(0, Int.MAX_VALUE)
         }
-        if (id == 0) connectionCredit += increment else streamCredit.merge(id, increment.toLong(), Long::plus)
         frame(WINDOW_UPDATE, 0, id, if (data.consumeInt(0, 15) == 0) bytes(data.consumeInt(0, 8)) else int32(increment))
     }
 
@@ -179,8 +198,6 @@ private class Http2Client(private val data: FuzzedDataProvider) {
                 7 -> 1L shl 31
                 else -> data.consumeLong(0, 0xFFFFFFFFL)
             }
-            if (setting == 4 && value <= Int.MAX_VALUE) maxInitial = maxOf(maxInitial, value)
-            if (setting == 5 && value in 16384..(1L shl 24) - 1) maxFrame = maxOf(maxFrame, value.toInt())
             payload.write(byteArrayOf((setting ushr 8).toByte(), setting.toByte()) + int32(value.toInt()))
         }
         if (data.consumeInt(0, 15) == 0) payload.write(bytes(data.consumeInt(1, 5)))
@@ -246,6 +263,14 @@ private class Http2Client(private val data: FuzzedDataProvider) {
     private fun <T> pick(list: List<T>): T = list[data.consumeInt(0, list.size - 1)]
 
     fun verify(output: ByteArray, reset: Boolean) {
+        try {
+            checkFrames(output, reset)
+        } catch (failure: IllegalStateException) {
+            throw IllegalStateException("${failure.message}; the client sent $log", failure)
+        }
+    }
+
+    private fun checkFrames(output: ByteArray, reset: Boolean) {
         val decoder = JdkDecoder()
         val sent = HashMap<Int, Long>()
         var total = 0L

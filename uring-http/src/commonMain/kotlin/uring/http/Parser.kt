@@ -421,8 +421,10 @@ internal fun chunkSize(at: Long, length: Int): Long {
     while (p < length) {
         val d = hex(getByte(at + p))
         if (d < 0) break
+        // Checked before the shift too, which would overflow otherwise.
         if (size > (1L shl 56)) return -1
         size = size * 16 + d
+        if (size > (1L shl 60)) return -1
         p++
     }
     if (p == 0) return -1
