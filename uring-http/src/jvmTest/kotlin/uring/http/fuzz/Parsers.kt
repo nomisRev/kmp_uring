@@ -107,11 +107,25 @@ object LineFuzz {
         copyToNative(bytes, 0, input, n)
         val line = String(bytes, 0, n, Charsets.ISO_8859_1)
         val size = within(input, n) { chunkSize(input, n) }
-        val expected = CHUNK_LINE.matchEntire(line)?.let { BigInteger(it.groupValues[1], 16) }
+        val expected = deep(line) { CHUNK_LINE.matchEntire(line)?.let { BigInteger(it.groupValues[1], 16) } }
             ?.let { if (it > BigInteger.ONE.shiftLeft(60)) -1L else it.toLong() } ?: -1L
         check(size == expected) { "the chunk line ${quote(line)}: $size, not $expected" }
         val field = within(input, n) { fieldLine(input, n) }
         check(field == FIELD_LINE.matches(line)) { "the field line ${quote(line)}: $field" }
+    }
+
+    /**
+     * Runs [block] on a thread with a stack of 1 GiB for a [line] of more than 256 characters: java.util.regex recurses
+     * for each repeat of a group, as for each character of a quoted string, and a line of 64 KiB would overflow the
+     * stack of the fuzzer's thread.
+     */
+    private fun <T> deep(line: String, block: () -> T): T {
+        if (line.length <= 256) return block()
+        var result: Result<T>? = null
+        val thread = Thread(null, { result = runCatching(block) }, "regex", 1L shl 30)
+        thread.start()
+        thread.join()
+        return result!!.getOrThrow()
     }
 
     private const val TOKEN = "[!#\$%&'*+\\-.^_`|~0-9A-Za-z]+"

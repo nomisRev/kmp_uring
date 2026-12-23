@@ -15,6 +15,8 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -38,6 +40,16 @@ private val COUNT = "/count".encodeToByteArray()
 private val TEXT = "text/plain".encodeToByteArray()
 private val HELLO = "Hello, World!".encodeToByteArray()
 private val BODY = ByteArray(200_000) { (it % 251).toByte() }
+private val STREAM = "/stream".encodeToByteArray()
+private val TRAILERS = "/trailers".encodeToByteArray()
+private val STREAM_LARGE = "/stream-large".encodeToByteArray()
+private val STREAM_LENGTH = "/stream-length".encodeToByteArray()
+private val STREAM_FAIL = "/stream-fail".encodeToByteArray()
+private val OWN = "/own".encodeToByteArray()
+private val NO_CONTENT = "/204".encodeToByteArray()
+private val ANNOUNCE = HttpFields().add("trailer".encodeToByteArray(), "x-sum".encodeToByteArray())
+private val OWN_FIELDS = HttpFields().add("cache-control".encodeToByteArray(), "no-store".encodeToByteArray())
+    .add("x-a".encodeToByteArray(), "b".encodeToByteArray())
 
 private const val DATA = 0
 private const val HEADERS = 1
@@ -56,6 +68,7 @@ private const val PADDED = 8
 fun main() {
     hpack()
     val hangCancelled = CountDownLatch(1)
+    val streamCancelled = CountDownLatch(1)
     val server = Server(UringConfig(port = PORT, threads = 1)) {
         it.serveHttp { request, response ->
             when {
@@ -78,6 +91,28 @@ fun main() {
                     }
                     response.respond(200, null, "$length $sum".encodeToByteArray())
                 }
+                request.pathEquals(STREAM) -> response.stream(200, TEXT) { body ->
+                    for (part in listOf("hello", " ", "world", "")) body.write(part.encodeToByteArray())
+                }
+                request.pathEquals(TRAILERS) -> response.stream(200, null, headers = ANNOUNCE) { body ->
+                    body.write("abc".encodeToByteArray())
+                    body.trailers(HttpFields().add("x-sum".encodeToByteArray(), "3".encodeToByteArray()))
+                }
+                request.pathEquals(STREAM_LARGE) -> try {
+                    response.stream(200, null) { body -> body.write(BODY) }
+                } finally {
+                    if (currentCoroutineContext().job.isCancelled) streamCancelled.countDown()
+                }
+                request.pathEquals(STREAM_LENGTH) -> response.stream(200, null, contentLength = 6) { body ->
+                    body.write("abc".encodeToByteArray())
+                    body.write("def".encodeToByteArray())
+                }
+                request.pathEquals(STREAM_FAIL) -> response.stream(200, null) { body ->
+                    body.write("abc".encodeToByteArray())
+                    throw HttpException(500, "failed after the head")
+                }
+                request.pathEquals(OWN) -> response.respond(200, null, HELLO, OWN_FIELDS)
+                request.pathEquals(NO_CONTENT) -> response.respond(204, null, ByteArray(0))
                 request.pathEquals(HANG) -> try {
                     awaitCancellation()
                 } finally {
@@ -96,6 +131,7 @@ fun main() {
     framesSplitAnywhere()
     headHasNoContent()
     manyStreams()
+    streamedResponses(streamCancelled)
     check(runBlocking { server.stop(5.seconds) })
     stopEndsWithGoAway()
     idleEndsWithGoAway()
@@ -397,6 +433,76 @@ private fun headHasNoContent() {
     }
 }
 
+// Streamed responses: DATA as the handler writes it and the windows let it, then END_STREAM on an empty DATA frame or
+// on the HEADERS of the trailers. A reset cancels a handler that waits for a window, and a handler that fails after
+// its head resets its stream. The fields of the response's own, and none in a 204.
+private fun streamedResponses(cancelled: CountDownLatch) {
+    H2().use { c ->
+        c.request(1, "/stream")
+        val (_, r) = c.responses(1).single()
+        check(r.status == 200 && r.text == "hello world" && r.headers["content-type"] == "text/plain") { r.headers }
+        check("content-length" !in r.headers && r.reset == -1 && r.dataFrames == listOf(5, 1, 5, 0)) { r.dataFrames }
+
+        c.request(3, "/trailers")
+        val (_, t) = c.responses(3).single()
+        check(t.text == "abc" && t.headers["trailer"] == "x-sum" && t.trailers == mapOf("x-sum" to "3")) { t.trailers }
+        check(t.dataFrames == listOf(3)) { t.dataFrames }
+
+        c.request(5, "/stream-length")
+        val (_, l) = c.responses(5).single()
+        check(l.text == "abcdef" && l.headers["content-length"] == "6")
+
+        c.request(7, "/stream", method = "HEAD")
+        val (_, h) = c.responses(7).single()
+        check(h.status == 200 && h.body.size() == 0 && h.dataFrames.isEmpty() && "content-length" !in h.headers)
+
+        c.request(9, "/stream-fail")
+        val (_, f) = c.responses(9).single()
+        check(f.text == "abc" && f.reset == 2) { "${f.text} ${f.reset}" } // INTERNAL_ERROR
+
+        c.request(11, "/own")
+        val (_, o) = c.responses(11).single()
+        check(o.headers["cache-control"] == "no-store" && o.headers["x-a"] == "b" && o.headers["content-length"] == "13")
+
+        c.request(13, "/204")
+        val (_, n) = c.responses(13).single()
+        check(n.status == 204 && "content-length" !in n.headers && n.body.size() == 0) { n.headers }
+    }
+    // The body waits for the windows, as one written whole does.
+    H2().use { c ->
+        c.request(1, "/stream-large")
+        var received = 0
+        while (received < 65535) {
+            val f = c.next()
+            if (f.type == DATA) received += f.payload.size
+        }
+        c.socket.soTimeout = 300
+        check(runCatching { c.next() }.exceptionOrNull() is SocketTimeoutException) { "data beyond the window" }
+        c.socket.soTimeout = 5000
+        c.windowUpdate(0, BODY.size)
+        c.windowUpdate(1, BODY.size)
+        val rest = c.responses(1).single().second
+        check(received + rest.body.size() == BODY.size)
+        check(rest.body.toByteArray().contentEquals(BODY.copyOfRange(received, BODY.size)))
+    }
+    // A reset while the handler waits for a window cancels it, and the connection goes on.
+    H2().use { c ->
+        c.request(1, "/stream-large")
+        var received = 0
+        while (received < 65535) {
+            val f = c.next()
+            if (f.type == DATA) received += f.payload.size
+        }
+        check(cancelled.count == 1L)
+        c.frame(RST_STREAM, 0, 1, int32(8)) // CANCEL
+        check(cancelled.await(2, TimeUnit.SECONDS)) { "the handler of a reset stream waits on" }
+        // Stream 1 took all of the connection's window.
+        c.windowUpdate(0, 65535)
+        c.request(3, "/plaintext")
+        check(c.responses(3).single().second.text == "Hello, World!")
+    }
+}
+
 // One connection serves stream after stream, and 50 that arrive in one write.
 private fun manyStreams() = H2().use { c ->
     for (i in 0 until 1000) {
@@ -573,6 +679,8 @@ private class Frame(val type: Int, val flags: Int, val stream: Int, val payload:
 private class Response {
     var status = 0
     val headers = HashMap<String, String>()
+    val trailers = HashMap<String, String>()
+    val dataFrames = ArrayList<Int>()
     val body = ByteArrayOutputStream()
     var reset = -1
     var at = 0L
@@ -704,7 +812,10 @@ private class H2(handshake: Boolean = true, private val ackPings: Boolean = true
             }
             when (f.type) {
                 HEADERS -> headers(f.payload, r)
-                DATA -> r.body.write(f.payload)
+                DATA -> {
+                    r.body.write(f.payload)
+                    r.dataFrames.add(f.payload.size)
+                }
                 RST_STREAM -> r.reset = int32(f.payload)
                 else -> other(f)
             }
@@ -719,10 +830,16 @@ private class H2(handshake: Boolean = true, private val ackPings: Boolean = true
     private fun headers(block: ByteArray, r: Response) {
         copyToNative(block, 0, scratch, block.size)
         check(decoder.decode(scratch, block.size, fields))
+        // A block after the response's head is its trailers.
+        val trailers = r.status != 0
         for (i in 0 until fields.count) {
             val name = text(fields.base + fields.nameStart(i), fields.nameLength(i))
             val value = text(fields.base + fields.valueStart(i), fields.valueLength(i))
-            if (name == ":status") r.status = value.toInt() else r.headers[name] = value
+            when {
+                name == ":status" -> r.status = value.toInt()
+                trailers -> r.trailers[name] = value
+                else -> r.headers[name] = value
+            }
         }
     }
 

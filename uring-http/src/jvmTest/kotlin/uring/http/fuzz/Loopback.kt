@@ -13,7 +13,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import uring.Server
 import uring.UringConfig
+import uring.copyFromNative
 import uring.http.HttpException
+import uring.http.HttpFields
 import uring.http.HttpRequest
 import uring.http.HttpResponse
 import uring.http.serveHttp
@@ -25,7 +27,6 @@ import uring.http.serveHttp
  * gave it, by asking it for a response on a connection of its own.
  */
 internal object LoopbackServer {
-    const val PORT = 18190
     private const val TIMEOUT_MILLIS = 5000
     private val printed = StringBuffer()
     private var barrier: Socket? = null
@@ -38,8 +39,12 @@ internal object LoopbackServer {
     private val BIG = "/l".encodeToByteArray()
     private val REFUSE = "/x".encodeToByteArray()
     private val LATER = "/s".encodeToByteArray()
+    private val CHUNKS = "/c".encodeToByteArray()
+    private val KNOWN = "/k".encodeToByteArray()
+    private val SUM = "x-sum".encodeToByteArray()
+    private val ANNOUNCE = HttpFields().add("trailer".encodeToByteArray(), SUM)
 
-    val PATHS = listOf("/", "/e", "/r", "/l", "/x", "/s")
+    val PATHS = listOf("/", "/e", "/r", "/l", "/x", "/s", "/c", "/k")
 
     private val started by lazy {
         val stderr = System.err
@@ -54,7 +59,8 @@ internal object LoopbackServer {
                 printed.append(String(b, off, len, Charsets.ISO_8859_1))
             }
         }, true))
-        val server = Server(UringConfig(port = PORT, threads = 1)) {
+        // A port of its own, since the targets may run side by side.
+        val server = Server(UringConfig(port = 0, threads = 1)) {
             it.serveHttp { request, response -> handle(request, response) }
         }
         runBlocking { server.start() }
@@ -63,8 +69,8 @@ internal object LoopbackServer {
 
     /** Starts the server, and lets the target connect to it, which Jazzer's check for SSRF would otherwise not. */
     fun start() {
-        BugDetectors.allowNetworkConnections { host, port -> host in LOCAL && port == PORT }
-        started
+        val port = started.port
+        BugDetectors.allowNetworkConnections { host, to -> host in LOCAL && to == port }
     }
 
     private val LOCAL = setOf("127.0.0.1", "localhost")
@@ -82,6 +88,28 @@ internal object LoopbackServer {
                 yield()
                 response.respond(204, null, EMPTY)
             }
+            // The body back as it comes, in chunks on HTTP/1.1, and its length in a trailer.
+            request.pathStartsWith(CHUNKS) -> response.stream(200, null, headers = ANNOUNCE) { body ->
+                val piece = ByteArray(65536)
+                var length = 0L
+                while (request.receiveBody()) {
+                    var at = 0
+                    while (at < request.bodyLength) {
+                        val n = minOf(piece.size, request.bodyLength - at)
+                        copyFromNative(request.bodyAddress + at, piece, 0, n)
+                        body.write(piece, 0, n)
+                        at += n
+                    }
+                    length += request.bodyLength
+                }
+                body.trailers(HttpFields().add(SUM, length.toString().encodeToByteArray()))
+            }
+            request.pathStartsWith(KNOWN) -> response.stream(200, null, contentLength = LARGE.size.toLong()) { body ->
+                for (at in LARGE.indices step 7000) {
+                    body.write(LARGE, at, minOf(7000, LARGE.size - at))
+                    if (at % 21000 == 0) body.flush()
+                }
+            }
             else -> response.respond(200, null, OK)
         }
     }
@@ -95,7 +123,7 @@ internal object LoopbackServer {
      */
     fun exchange(bytes: ByteArray, cuts: List<Int>): Output {
         val at = cuts.map { it % (bytes.size + 1) }.sorted()
-        Socket("127.0.0.1", PORT).use { socket ->
+        Socket("127.0.0.1", started.port).use { socket ->
             socket.tcpNoDelay = true
             socket.soTimeout = TIMEOUT_MILLIS
             val output = Output()
@@ -122,7 +150,7 @@ internal object LoopbackServer {
     fun settle() {
         val request = "GET / HTTP/1.1\r\nhost: a\r\n\r\n".encodeToByteArray()
         for (attempt in 1..2) {
-            val socket = barrier ?: Socket("127.0.0.1", PORT).also {
+            val socket = barrier ?: Socket("127.0.0.1", started.port).also {
                 it.soTimeout = TIMEOUT_MILLIS
                 barrier = it
             }

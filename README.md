@@ -72,6 +72,20 @@ several servers and compares what each one parsed: here uring-http, Go's net/htt
 at the parser, the Garden's trophies and its mutations. The four rules above came from it. What is left are refusals
 the RFC allows (bare LF, obs-fold) or requires (a Host that is missing, repeated or invalid), and what one of the others
 does alone. [REDbot](https://redbot.org) finds nothing on the app's responses but the caching they leave to clients.
+`scripts/h1spec.sh` runs [h1spec](https://github.com/uNetworking/h1spec), and both servers pass its 33 tests.
+`scripts/hpack-test-case.sh` decodes the blocks of [hpack-test-case](https://github.com/http2jp/hpack-test-case), as
+eleven other implementations encoded them, into the fields their stories say.
+
+`scripts/fuzz.sh` runs [Jazzer](https://github.com/CodeIntelligenceTesting/jazzer) 0.30.0 on five targets. HeadFuzz and
+LineFuzz hold the head, chunk-line and field-line parsers against the RFC's grammar written as regular expressions, and
+HpackFuzz holds the HPACK decoder against the JDK's, with a hook that fails a read of native memory outside the input.
+Http1Fuzz and Http2Fuzz send connections, cut anywhere, to a server in the fuzzer's process: it must not fail or hang,
+and over HTTP/2 must send frames the client could decode, on streams it opened, within the windows it gave. They
+found a chunk size above 2^60 that was taken, and a bug in the JDK's own HPACK decoder (JDK 25 and 26): when a dynamic
+table size update leaves the table's ring exactly full, its tail is left past the end, and the next field added after
+an eviction throws ArrayIndexOutOfBoundsException in `jdk.internal.net.http.hpack.SimpleHeaderTable$CircularBuffer`.
+Two blocks show it: `400000400000` adds two empty fields of 32 octets, then `3f246500` sets the table to 67 octets and adds a
+third.
 
 The same port serves HTTP/2 over cleartext to clients that start with its preface (prior knowledge, RFC 9113). Each
 stream's handler runs in its own coroutine on the connection's ring, and a writer coroutine sends what they write
@@ -100,6 +114,22 @@ holds back its own upload and no other. What a handler leaves is dropped while s
 with RST_STREAM NO_ERROR (RFC 9113, 8.1). `scripts/edge.sh` sends bodies of 1 MiB, also chunked, with 100-continue, over
 HTTP/2 and over HTTPS, and of 2 MiB.
 
+A handler answers with `response.respond(status, contentType, body)`, or streams with
+`response.stream(status, contentType, contentLength) { body -> ... }`: `body.write` copies into the connection's output,
+which goes out on `body.flush()` and whenever 64 KiB waits, and the response ends when the block returns. Without a
+length, HTTP/1.1 sends chunks (RFC 9112, 7.1), HTTP/1.0 closes the connection after the body, and HTTP/2 sends DATA as
+the flow-control windows let it, the handler waiting for them, as for at most 1 MiB queued on the connection.
+`body.trailers(fields)` ends the body with trailer fields: in the last chunk over HTTP/1.1, in a HEADERS frame over
+HTTP/2. HTTP/1.1 has no trailers after a body of a length, and drops them. A write past the Content-Length throws, and
+the handler may go on. A handler that throws once the head went out, or writes less than its Content-Length, cuts the
+response short: HTTP/1.1 closes the connection without the last chunk, HTTP/2 resets the stream with INTERNAL_ERROR.
+Both take `headers`, an `HttpFields` that a handler fills and may keep for the next responses, so that they allocate
+nothing: names are lowercase tokens, values have no control characters and no blank at either end, and the fields
+the server writes itself (Content-Length, Content-Type, Date, Transfer-Encoding) or that only describe a connection
+(Connection, Keep-Alive, Proxy-Connection, Upgrade, TE) are refused. A 204 or 304 has no content and no
+Content-Length (RFC 9110, 8.6). The checks cover each of these over HTTP/1.1 and HTTP/2, HEAD and pipelining after a
+streamed response.
+
 A client cannot hold a connection by being slow. `HttpTimeouts` closes it, without a response, when a request's head has
 not come whole 30 seconds after its first bytes, or after the connection opened, and when no request comes for 60
 seconds after the last response. HTTP/2 counts those 60 seconds while no handler runs and no DATA goes out, so a request
@@ -126,14 +156,16 @@ client certificates, SNI with several certificates, and OCSP stapling. A handsha
 `Server.stop()` drains the active HTTP handlers, cancels the ones left after its grace period, and waits for their
 cleanup. `Server.join()` only waits. Call both outside the proactors. See the
 [core lifecycle and performance notes](uring/README.md) for TCP handlers and cancelled sends.
-Chunked responses and a client remain unimplemented.
+A client remains unimplemented.
 
 ## Running
 
 Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does) and JDK 25 for the build. The commands
 below are for arm64. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds: `scripts/servers.sh` runs the
 binaries of the machine's architecture. Docker on an arm64 Mac runs x86-64 through Rosetta, which has no io_uring, so
-`.github/workflows/x86-64.yml` runs the checks, `edge.sh` and `h2spec.sh` on GitHub's x86-64 runners.
+`.github/workflows/x86-64.yml` runs the checks, `edge.sh`, `h2spec.sh`, `h1spec.sh`, `hpack-test-case.sh` and each
+fuzz target on GitHub's x86-64 runners: two minutes a target after a push, 15 after one whose message says
+`[long fuzz]`.
 
 ```sh
 scripts/fetch-kron.sh

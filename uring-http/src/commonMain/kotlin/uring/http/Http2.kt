@@ -12,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.handleCoroutineException
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -176,6 +177,9 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
 
     override suspend fun next(request: HttpRequest): Boolean = owner.nextBody(this)
 
+    // A streamed body's writer, waiting for a window or for the connection's output to drain.
+    var writeWaiter: CancellableContinuation<Unit>? = null
+
     // A body the windows did not let out yet, from [pendingOffset]. It is copied once it has to wait.
     var pending: ByteArray? = null
     var pendingOffset = 0
@@ -200,6 +204,7 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
         pending = null
         pendingCopied = false
         blocked = false
+        writeWaiter = null
         response.written = false
     }
 }
@@ -305,6 +310,10 @@ internal class Http2Connection(
     private var sideCapacity = 0
     private var writerIdle: CancellableContinuation<Unit>? = null
     private var readerWaits: CancellableContinuation<Unit>? = null
+
+    // Streamed bodies' writers that wait for the output to drain, and a list to swap with as they are woken.
+    private var drainWaiters = ArrayList<CancellableContinuation<Unit>>()
+    private var wokenWaiters = ArrayList<CancellableContinuation<Unit>>()
     private var outputDone = false
     private var head = ByteArray(64)
 
@@ -661,12 +670,12 @@ internal class Http2Connection(
         s.remoteClosed = endStream
         when (requestOf(s)) {
             MALFORMED -> streamError(id, PROTOCOL_ERROR)
-            TOO_LARGE -> respond(s, 431, null, EMPTY)
+            TOO_LARGE -> respond(s, 431, null, EMPTY, null)
             // Without DATA, a content-length above 0 is wrong (8.1.1).
             else -> if (endStream && s.contentLength > 0) streamError(id, PROTOCOL_ERROR)
             else if (s.contentLength > maxBody) {
                 s.bodyFailed = 413
-                respond(s, 413, null, EMPTY)
+                respond(s, 413, null, EMPTY, null)
             } else {
                 s.running = true
                 s.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run(s) }
@@ -766,7 +775,7 @@ internal class Http2Connection(
         if (s.blocked && sendWindow > 0) {
             blocked.remove(s)
             s.blocked = false
-            send(s)
+            unblock(s)
         }
     }
 
@@ -1007,13 +1016,13 @@ internal class Http2Connection(
     // --- Responses --------------------------------------------------------------------------------------------
 
     /** Writes the response of [s]: HEADERS, then DATA as far as the flow-control windows let it. */
-    internal fun respond(s: Http2Stream, status: Int, contentType: ByteArray?, body: ByteArray) {
-        check(!s.response.written) { "a response was already written" }
-        require(status in 200..999) { "an HTTP/2 response has a final status" }
+    internal fun respond(s: Http2Stream, status: Int, contentType: ByteArray?, body: ByteArray, headers: HttpFields?) {
+        check(!s.response.written) { "A response was already written" }
         s.response.written = true
         if (s.closed || ended) return
+        val noContent = status == 204 || status == 304
         val empty = body.isEmpty() || s.head
-        responseHead(s.id, status, contentType, body.size, endStream = empty)
+        responseHead(s.id, status, contentType, if (noContent) -1 else body.size.toLong(), headers, endStream = empty)
         if (empty) return localEnd(s)
         s.pending = body
         s.pendingOffset = 0
@@ -1021,18 +1030,101 @@ internal class Http2Connection(
         send(s)
     }
 
-    // :status, date, content-type and content-length, without indexing, so the encoder keeps no table.
-    private fun responseHead(id: Int, status: Int, contentType: ByteArray?, contentLength: Int, endStream: Boolean) {
-        val room = 32 + IMF_FIXDATE_LENGTH + 10 + (contentType?.size ?: 0)
-        if (head.size < room) head = ByteArray(room)
+    /** Writes the head of a streamed response of [s]: the body follows with [writeData]. */
+    internal fun startStream(s: Http2Stream, status: Int, contentType: ByteArray?, contentLength: Long, headers: HttpFields?, noContent: Boolean) {
+        check(!s.response.written) { "A response was already written" }
+        s.response.written = true
+        if (s.closed || ended) return
+        val endStream = s.head || noContent
+        responseHead(s.id, status, contentType, contentLength, headers, endStream)
+        if (endStream) localEnd(s)
+    }
+
+    /**
+     * Writes [length] bytes of [bytes] to the body of [s] as DATA frames, as far as the windows let it, and waits for
+     * them to open for the rest (6.9.1). It waits too while the connection's output is more than it lets wait.
+     */
+    internal suspend fun writeData(s: Http2Stream, bytes: ByteArray, offset: Int, length: Int) {
+        var at = offset
+        val end = offset + length
+        while (at < end) {
+            if (s.closed || ended) {
+                // Reset by the client, or the connection ends: the handler is cancelled.
+                currentCoroutineContext().ensureActive()
+                throw IllegalStateException("The stream was closed")
+            }
+            if (connection.pendingOutput + sideLength > MAX_BACKLOG) {
+                wake()
+                suspendCancellableCoroutine { drainWaiters.add(it) }
+                continue
+            }
+            val n = minOf((end - at).toLong(), maxFrame.toLong(), s.sendWindow, sendWindow).toInt()
+            if (n <= 0) {
+                if (!s.blocked) {
+                    s.blocked = true
+                    blocked.add(s)
+                }
+                try {
+                    suspendCancellableCoroutine { s.writeWaiter = it }
+                } finally {
+                    s.writeWaiter = null
+                }
+                continue
+            }
+            val out = reserve(FRAME_HEADER + n)
+            frameHeader(out, n, DATA, 0, s.id)
+            copyToNative(bytes, at, out + FRAME_HEADER, n)
+            commit(FRAME_HEADER + n)
+            at += n
+            s.sendWindow -= n
+            sendWindow -= n
+        }
+    }
+
+    /** Ends the body of [s]: with HEADERS of the [trailers] (8.1), or an empty DATA frame (END_STREAM). */
+    internal fun endData(s: Http2Stream, trailers: HttpFields?) {
+        if (s.closed || ended || s.localClosed) return
+        if (trailers != null && trailers.size > 0) {
+            var room = 0L
+            for (i in 0 until trailers.size) room += trailers.name(i).size + trailers.value(i).size + 11
+            require(room <= Int.MAX_VALUE)
+            if (head.size < room) head = ByteArray(room.toInt())
+            var n = 0
+            for (i in 0 until trailers.size) n = hpackField(head, n, trailers.name(i), trailers.value(i))
+            headerFrames(s.id, n, endStream = true)
+        } else {
+            val out = reserve(FRAME_HEADER)
+            frameHeader(out, 0, DATA, END_STREAM, s.id)
+            commit(FRAME_HEADER)
+        }
+        localEnd(s)
+    }
+
+    /** The body of [s] did not end as it should: the stream is reset, so that the client does not take it whole. */
+    internal fun abortData(s: Http2Stream) {
+        if (!s.closed && !ended) streamError(s.id, INTERNAL_ERROR)
+    }
+
+    // :status, date, content-type, the handler's fields and content-length, without indexing, so the encoder keeps no
+    // table. No content-length when [contentLength] is negative.
+    private fun responseHead(id: Int, status: Int, contentType: ByteArray?, contentLength: Long, headers: HttpFields?, endStream: Boolean) {
+        var room = 32L + IMF_FIXDATE_LENGTH + 20 + (contentType?.size ?: 0)
+        if (headers != null) for (i in 0 until headers.size) room += headers.name(i).size + headers.value(i).size + 11
+        require(room <= Int.MAX_VALUE)
+        if (head.size < room) head = ByteArray(room.toInt())
         var n = when (status) {
             200 -> 8; 204 -> 9; 206 -> 10; 304 -> 11; 400 -> 12; 404 -> 13; 500 -> 14
             else -> 0
-        }.let { index -> if (index > 0) hpackInteger(head, 0, 7, 0x80, index) else hpackNumber(head, 0, STATUS_INDEX, status) }
+        }.let { index -> if (index > 0) hpackInteger(head, 0, 7, 0x80, index) else hpackNumber(head, 0, STATUS_INDEX, status.toLong()) }
         n = hpackLiteral(head, n, DATE_INDEX, httpDate())
         if (contentType != null) n = hpackLiteral(head, n, CONTENT_TYPE_INDEX, contentType)
-        n = hpackNumber(head, n, CONTENT_LENGTH_INDEX, contentLength)
-        // A block larger than a frame goes on in CONTINUATION frames.
+        if (headers != null) for (i in 0 until headers.size) n = hpackField(head, n, headers.name(i), headers.value(i))
+        if (contentLength >= 0) n = hpackNumber(head, n, CONTENT_LENGTH_INDEX, contentLength)
+        headerFrames(id, n, endStream)
+    }
+
+    // The block in [head], [n] bytes, in a HEADERS frame and the CONTINUATION frames it goes on in when larger.
+    private fun headerFrames(id: Int, n: Int, endStream: Boolean) {
         var at = 0
         while (true) {
             val size = minOf(n - at, maxFrame)
@@ -1093,8 +1185,14 @@ internal class Http2Connection(
             }
             blocked.removeAt(i)
             s.blocked = false
-            send(s)
+            unblock(s)
         }
+    }
+
+    private fun unblock(s: Http2Stream) {
+        val writer = s.writeWaiter ?: return send(s)
+        s.writeWaiter = null
+        writer.resume(Unit)
     }
 
     // The server has sent END_STREAM. The response may have come before the whole request (8.1).
@@ -1241,9 +1339,18 @@ internal class Http2Connection(
                     connection.commit(sideLength)
                     sideLength = 0
                 }
-                if (connection.pendingOutput + sideLength < MAX_BACKLOG / 2) readerWaits?.let {
-                    readerWaits = null
-                    it.resume(Unit)
+                if (connection.pendingOutput + sideLength < MAX_BACKLOG / 2) {
+                    readerWaits?.let {
+                        readerWaits = null
+                        it.resume(Unit)
+                    }
+                    if (drainWaiters.isNotEmpty()) {
+                        val waiters = drainWaiters
+                        drainWaiters = wokenWaiters
+                        wokenWaiters = waiters
+                        for (waiter in waiters) waiter.resume(Unit)
+                        waiters.clear()
+                    }
                 }
                 if (connection.pendingOutput == 0) {
                     if (outputDone) return

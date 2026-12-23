@@ -272,6 +272,9 @@ private class Http2Client(private val data: FuzzedDataProvider) {
 
     private fun checkFrames(output: ByteArray, reset: Boolean) {
         val decoder = JdkDecoder()
+        // The streams with a final head, then those ended.
+        val answered = HashSet<Int>()
+        val ended = HashSet<Int>()
         val sent = HashMap<Int, Long>()
         var total = 0L
         var at = 0
@@ -287,6 +290,8 @@ private class Http2Client(private val data: FuzzedDataProvider) {
             when (type) {
                 DATA -> {
                     check(id in opened) { "$what: DATA on a stream the client did not open" }
+                    check(id in answered && id !in ended) { "$what: DATA ${if (id in ended) "after the stream ended" else "before the head"}" }
+                    if (flags and END_STREAM != 0) ended += id
                     val onStream = sent.merge(id, length.toLong(), Long::plus)!!
                     total += length
                     check(onStream <= maxInitial + (streamCredit[id] ?: 0)) { "$what: $onStream bytes on the stream, past its window" }
@@ -297,9 +302,16 @@ private class Http2Client(private val data: FuzzedDataProvider) {
                     check(flags and (END_HEADERS or PADDED or PRIORITY_FLAG) == END_HEADERS) { "$what: flags $flags" }
                     val fields = decoder.decode(output.copyOfRange(at + 9, at + 9 + length), length)
                     check(fields != null) { "$what: a block the JDK refuses: ${decoder.refusal}" }
-                    check(fields.firstOrNull()?.let { it.first == ":status" && Regex("[1-5]\\d\\d").matches(it.second) } == true) {
-                        "$what: $fields"
+                    check(id !in ended) { "$what: HEADERS after the stream ended" }
+                    if (id in answered) {
+                        // Trailers (RFC 9113, 8.1): they end the stream, and have no pseudo-header fields.
+                        check(flags and END_STREAM != 0 && fields.none { it.first.startsWith(":") }) { "$what: trailers $fields" }
+                    } else {
+                        val status = fields.firstOrNull()?.takeIf { it.first == ":status" }?.second
+                        check(status != null && Regex("[1-5]\\d\\d").matches(status)) { "$what: $fields" }
+                        if (!status.startsWith("1")) answered += id
                     }
+                    if (flags and END_STREAM != 0) ended += id
                 }
                 RST_STREAM -> check(id != 0 && length == 4) { what }
                 SETTINGS -> check(id == 0 && length % 6 == 0 && (flags and ACK == 0 || length == 0)) { what }

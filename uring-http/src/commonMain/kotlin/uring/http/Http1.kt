@@ -18,33 +18,166 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
     /** The request was HEAD: the response has no content, only its Content-Length (RFC 9110, 9.3.2). */
     @PublishedApi internal var head = false
 
+    /** The request was HTTP/1.0, which has no chunked coding: a body of no known length ends with the connection. */
+    @PublishedApi internal var http10 = false
+
     /** The HTTP/2 stream this responds on, or null on HTTP/1.1. */
     internal var stream: Http2Stream? = null
 
     /** The input of the HTTP/1.1 connection, which says whether the connection can go on after the body. */
     @PublishedApi internal var input: Http1Input? = null
 
+    @PublishedApi internal val body = ResponseBody(this)
+
+    // What writeHead reserved, the head and the bytes after it.
+    private var reservedLength = 0
+
     /**
-     * Writes the whole response: status line, Date, Content-Type when given, Content-Length and [body]. On HTTP/2 the
-     * response is the stream's only one, and the windows of flow control may let [body] out later: it is copied then.
+     * Writes the whole response: status line, Date, Content-Type when given, [headers], Content-Length and [body]. A
+     * 204 (No Content) or 304 (Not Modified) response has no content, and no Content-Length (RFC 9110, 8.6). On HTTP/2
+     * the response is the stream's only one, and the windows of flow control may let [body] out later: it is copied
+     * then.
      */
-    fun respond(status: Int, contentType: ByteArray?, body: ByteArray) {
-        stream?.let { return it.owner.respond(it, status, contentType, body) }
+    fun respond(status: Int, contentType: ByteArray?, body: ByteArray, headers: HttpFields? = null) {
+        require(status in 200..999) { "A final status: $status" }
+        val noContent = status == 204 || status == 304
+        require(!noContent || body.isEmpty()) { "A $status response has no content" }
+        stream?.let { return it.owner.respond(it, status, contentType, body, headers) }
+        check(!written) { "A response was already written" }
         if (connection.isClosing || input?.keepsConnection() == false) last = true
+        val content = if (head) 0 else body.size
+        val at = writeHead(status, contentType, headers, if (noContent) NO_LENGTH else body.size.toLong(), false, content)
+        if (content > 0) copyToNative(body, 0, at, content)
+        connection.commit(reservedLength)
+        written = true
+    }
+
+    /**
+     * Streams the response: its head, with Content-Type when given and [headers], then what [block] writes to the
+     * body, as it writes it. Each [ResponseBody.write] waits while the client's window (HTTP/2) or the connection's
+     * output (HTTP/1.1) is full. With a [contentLength] the body is that long; it must be. Without, HTTP/1.1 sends it
+     * in chunks (RFC 9112, 7.1), and to an HTTP/1.0 client until the connection closes. A HEAD request gets the head
+     * only, and a 204 or 304 response has no content.
+     *
+     * The response ends when [block] does, with the trailers it gave [ResponseBody.trailers]. If [block] throws once
+     * the head is out, the response cannot be answered otherwise: HTTP/1.1 closes the connection where the body is,
+     * and HTTP/2 resets the stream (INTERNAL_ERROR), so that the client sees it end before its end.
+     */
+    suspend inline fun stream(
+        status: Int,
+        contentType: ByteArray?,
+        contentLength: Long = -1,
+        headers: HttpFields? = null,
+        block: (ResponseBody) -> Unit,
+    ) {
+        val body = startStream(status, contentType, contentLength, headers)
+        var failure: Throwable? = null
+        try {
+            block(body)
+        } catch (thrown: Throwable) {
+            failure = thrown
+            throw thrown
+        } finally {
+            // A return out of the handler from inside block ends the body too.
+            if (failure == null) body.finish() else body.abort()
+        }
+    }
+
+    @PublishedApi internal fun startStream(status: Int, contentType: ByteArray?, contentLength: Long, headers: HttpFields?): ResponseBody {
+        require(status in 200..999) { "A final status: $status" }
+        require(contentLength >= -1) { "A negative length: $contentLength" }
+        val noContent = status == 204 || status == 304
+        require(!noContent || contentLength <= 0) { "A $status response has no content" }
+        val s = stream
+        if (s != null) {
+            s.owner.startStream(s, status, contentType, if (noContent) NO_LENGTH else contentLength, headers, noContent)
+            return body.begin(if (s.head || noContent) NONE else H2, contentLength, noContent)
+        }
+        check(!written) { "A response was already written" }
+        if (connection.isClosing || input?.keepsConnection() == false) last = true
+        val mode = when {
+            head || noContent -> NONE
+            contentLength >= 0 -> LENGTH
+            http10 -> CLOSE
+            else -> CHUNKED
+        }
+        if (mode == CLOSE) last = true
+        val length = if (noContent) NO_LENGTH else contentLength
+        writeHead(status, contentType, headers, length, chunked = length < 0 && !noContent && !http10, extra = 0)
+        connection.commit(reservedLength)
+        written = true
+        return body.begin(mode, contentLength, noContent)
+    }
+
+    // The bytes of a body as HTTP/1.1 frames them, in pieces of at most FLUSH_AT, each flushed once that much waits.
+    internal suspend fun writeBody(mode: Int, bytes: ByteArray, offset: Int, length: Int) {
+        var at = offset
+        val end = offset + length
+        while (at < end) {
+            val n = minOf(end - at, FLUSH_AT)
+            if (mode == CHUNKED) {
+                var digits = 1
+                while (n ushr (4 * digits) != 0) digits++
+                var out = connection.reserve(digits + n + 4)
+                for (i in digits - 1 downTo 0) {
+                    putByte(out++, HEX[(n ushr (4 * i)) and 0xF])
+                }
+                out = copy(CRLF, out)
+                copyToNative(bytes, at, out, n)
+                copy(CRLF, out + n)
+                connection.commit(digits + n + 4)
+            } else {
+                connection.write(bytes, at, n)
+            }
+            at += n
+            if (connection.pendingOutput >= FLUSH_AT) connection.flush()
+        }
+    }
+
+    internal suspend fun flushBody() {
+        if (connection.pendingOutput > 0) connection.flush()
+    }
+
+    // The last chunk and the trailers, as field lines (RFC 9112, 7.1.2). Other framings have no place for trailers.
+    internal fun endBody(mode: Int, trailers: HttpFields?) {
+        if (mode != CHUNKED) return
+        val length = 5 + (trailers?.lineLength() ?: 0L)
+        require(length <= Int.MAX_VALUE)
+        var at = connection.reserve(length.toInt())
+        putByte(at++, '0'.code.toByte())
+        at = copy(CRLF, at)
+        if (trailers != null) at = fieldLines(trailers, at)
+        copy(CRLF, at)
+        connection.commit(length.toInt())
+    }
+
+    // The body did not end as framed: the connection closes after what was written of it.
+    internal fun abortBody() {
+        last = true
+    }
+
+    // Reserves the head and [extra] bytes after it, writes the head and returns where it ends. The framing is a
+    // Content-Length when [length] is not negative, chunked when [chunked], none otherwise.
+    private fun writeHead(status: Int, contentType: ByteArray?, headers: HttpFields?, length: Long, chunked: Boolean, extra: Int): Long {
         val line = statusLine(status)
         val date = httpDate()
         var digits = 1
-        var v = body.size
+        var v = length
         while (v >= 10) { v /= 10; digits++ }
 
         // Reserve once for the whole response. Sum in Long before writing through raw addresses.
         val typeLength = if (contentType == null) 0L else CONTENT_TYPE.size.toLong() + contentType.size + CRLF.size
         val closeLength = if (last) CONNECTION_CLOSE.size else 0
-        val content = if (head) 0 else body.size
-        val length = line.size + DATE.size + date.size + CRLF.size + typeLength + closeLength + CONTENT_LENGTH.size + digits +
-            CRLFCRLF.size + content
-        require(length <= Int.MAX_VALUE)
-        var at = connection.reserve(length.toInt())
+        val framing = when {
+            length >= 0 -> CONTENT_LENGTH.size + digits + CRLF.size
+            chunked -> CHUNKED_CODING.size
+            else -> 0
+        }
+        val total = line.size + DATE.size + date.size + CRLF.size + typeLength + (headers?.lineLength() ?: 0L) + closeLength +
+            framing + CRLF.size + extra
+        require(total <= Int.MAX_VALUE)
+        reservedLength = total.toInt()
+        var at = connection.reserve(reservedLength)
         at = copy(line, at)
         at = copy(DATE, at)
         at = copy(date, at)
@@ -54,17 +187,32 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
             at = copy(contentType, at)
             at = copy(CRLF, at)
         }
+        if (headers != null) at = fieldLines(headers, at)
         if (last) at = copy(CONNECTION_CLOSE, at)
-        at = copy(CONTENT_LENGTH, at)
-        v = body.size
-        for (i in digits - 1 downTo 0) {
-            putByte(at + i, ('0'.code + v % 10).toByte())
-            v /= 10
+        if (length >= 0) {
+            at = copy(CONTENT_LENGTH, at)
+            v = length
+            for (i in digits - 1 downTo 0) {
+                putByte(at + i, ('0'.code.toLong() + v % 10).toByte())
+                v /= 10
+            }
+            at = copy(CRLF, at + digits)
+        } else if (chunked) {
+            at = copy(CHUNKED_CODING, at)
         }
-        at = copy(CRLFCRLF, at + digits)
-        if (content > 0) copyToNative(body, 0, at, content)
-        connection.commit(length.toInt())
-        written = true
+        return copy(CRLF, at)
+    }
+
+    private fun fieldLines(fields: HttpFields, from: Long): Long {
+        var at = from
+        for (i in 0 until fields.size) {
+            at = copy(fields.name(i), at)
+            putByte(at, ':'.code.toByte())
+            putByte(at + 1, ' '.code.toByte())
+            at = copy(fields.value(i), at + 2)
+            at = copy(CRLF, at)
+        }
+        return at
     }
 
     private fun copy(bytes: ByteArray, at: Long): Long {
@@ -72,27 +220,126 @@ class HttpResponse @PublishedApi internal constructor(private val connection: Tc
         return at + bytes.size
     }
 
-    private companion object {
-        val DATE = "Date: ".encodeToByteArray()
-        val CONTENT_TYPE = "Content-Type: ".encodeToByteArray()
-        val CONNECTION_CLOSE = "Connection: close\r\n".encodeToByteArray()
-        val CONTENT_LENGTH = "Content-Length: ".encodeToByteArray()
-        val CRLF = "\r\n".encodeToByteArray()
-        val CRLFCRLF = "\r\n\r\n".encodeToByteArray()
-        val REASONS = mapOf(
-            200 to "OK", 201 to "Created", 204 to "No Content", 400 to "Bad Request", 401 to "Unauthorized",
-            403 to "Forbidden", 404 to "Not Found", 405 to "Method Not Allowed", 408 to "Request Timeout",
-            413 to "Content Too Large", 415 to "Unsupported Media Type", 431 to "Request Header Fields Too Large",
-            500 to "Internal Server Error", 501 to "Not Implemented",
+    @PublishedApi internal companion object {
+        // How a streamed body goes out: not at all, with a Content-Length, in chunks, until the connection closes, or
+        // in HTTP/2 DATA frames.
+        const val NONE = 0
+        const val LENGTH = 1
+        const val CHUNKED = 2
+        const val CLOSE = 3
+        const val H2 = 4
+
+        const val NO_LENGTH = -1L
+
+        private val DATE = "Date: ".encodeToByteArray()
+        private val CONTENT_TYPE = "Content-Type: ".encodeToByteArray()
+        private val CONNECTION_CLOSE = "Connection: close\r\n".encodeToByteArray()
+        private val CONTENT_LENGTH = "Content-Length: ".encodeToByteArray()
+        private val CHUNKED_CODING = "Transfer-Encoding: chunked\r\n".encodeToByteArray()
+        private val CRLF = "\r\n".encodeToByteArray()
+        private val HEX = "0123456789abcdef".encodeToByteArray()
+        private val REASONS = mapOf(
+            200 to "OK", 201 to "Created", 204 to "No Content", 304 to "Not Modified", 400 to "Bad Request",
+            401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 405 to "Method Not Allowed",
+            408 to "Request Timeout", 413 to "Content Too Large", 415 to "Unsupported Media Type",
+            431 to "Request Header Fields Too Large", 500 to "Internal Server Error", 501 to "Not Implemented",
         )
 
         // Built once, read by every proactor's thread.
-        val LINES: Array<ByteArray?> = arrayOfNulls<ByteArray>(600).also { lines ->
+        private val LINES: Array<ByteArray?> = arrayOfNulls<ByteArray>(600).also { lines ->
             for ((status, reason) in REASONS) lines[status] = "HTTP/1.1 $status $reason\r\n".encodeToByteArray()
         }
 
-        fun statusLine(status: Int): ByteArray =
+        private fun statusLine(status: Int): ByteArray =
             LINES.getOrNull(status) ?: "HTTP/1.1 $status \r\n".encodeToByteArray()
+    }
+}
+
+/**
+ * The body of a streamed response, for the block of [HttpResponse.stream]: written as the handler writes it, and ended
+ * when the block returns, or before with [trailers].
+ */
+class ResponseBody @PublishedApi internal constructor(private val response: HttpResponse) {
+    private var mode = HttpResponse.NONE
+    private var open = false
+    private var noContent = false
+
+    // What the Content-Length leaves to write, or -1 without one.
+    private var remaining = -1L
+
+    internal fun begin(mode: Int, contentLength: Long, noContent: Boolean): ResponseBody {
+        this.mode = mode
+        this.noContent = noContent
+        remaining = contentLength
+        open = true
+        return this
+    }
+
+    /**
+     * Writes [length] bytes of [bytes] from [offset] to the body, copied before it returns: the array can be used
+     * again. It waits while the client's window or the connection's output is full. Past the Content-Length that
+     * [HttpResponse.stream] was given, it throws IllegalStateException, as it does for content in a 204 or 304
+     * response. Over HTTP/1.1, the bytes go out once 64 KiB waits, or on [flush].
+     */
+    suspend fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset) {
+        require(offset >= 0 && length >= 0 && offset <= bytes.size - length)
+        check(open) { "The body has ended" }
+        if (length == 0) return
+        check(!noContent) { "A 204 or 304 response has no content" }
+        if (remaining >= 0) {
+            check(length <= remaining) { "$length bytes more than the Content-Length lets" }
+            remaining -= length
+        }
+        when (mode) {
+            HttpResponse.NONE -> return
+            HttpResponse.H2 -> response.stream!!.let { it.owner.writeData(it, bytes, offset, length) }
+            else -> response.writeBody(mode, bytes, offset, length)
+        }
+    }
+
+    /** Sends what was written of the body. HTTP/2 sends DATA as it is written, so there it has nothing to do. */
+    suspend fun flush() {
+        check(open) { "The body has ended" }
+        if (mode != HttpResponse.H2 && mode != HttpResponse.NONE) response.flushBody()
+    }
+
+    /**
+     * Ends the body with the trailer [fields] (RFC 9110, 6.5): nothing can be written after them. They go in HTTP/2's
+     * last HEADERS, and after HTTP/1.1's last chunk. Without a place for them they are dropped: in a response with a
+     * Content-Length on HTTP/1.1, to an HTTP/1.0 client, and in a response without content.
+     */
+    fun trailers(fields: HttpFields) {
+        end(fields)
+    }
+
+    @PublishedApi internal fun finish() {
+        if (!open) return
+        // A HEAD request's handler need not write what it would send.
+        if (remaining > 0 && mode != HttpResponse.NONE) {
+            abort()
+            throw IllegalStateException("The body ended $remaining bytes before its Content-Length")
+        }
+        end(null)
+    }
+
+    private fun end(trailers: HttpFields?) {
+        check(open) { "The body has ended" }
+        open = false
+        when (mode) {
+            HttpResponse.NONE -> return
+            HttpResponse.H2 -> response.stream!!.let { it.owner.endData(it, trailers) }
+            else -> response.endBody(mode, trailers)
+        }
+    }
+
+    @PublishedApi internal fun abort() {
+        if (!open) return
+        open = false
+        when (mode) {
+            HttpResponse.NONE -> return
+            HttpResponse.H2 -> response.stream!!.let { it.owner.abortData(it) }
+            else -> response.abortBody()
+        }
     }
 }
 
@@ -238,6 +485,7 @@ suspend inline fun TcpConnection.serveHttp(
                 response.written = false
                 response.last = !request.keepAlive
                 response.head = request.methodIs(HEAD_METHOD)
+                response.http10 = request.minorVersion == 0
                 try {
                     handler(request, response)
                 } catch (refused: HttpException) {

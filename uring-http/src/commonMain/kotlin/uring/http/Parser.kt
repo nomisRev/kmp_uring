@@ -18,7 +18,7 @@ private const val HTAB: Byte = 9
 private const val COLON: Byte = 58
 
 // tchar (RFC 9110, 5.6.2).
-private val TCHAR = BooleanArray(256).also { t ->
+internal val TCHAR = BooleanArray(256).also { t ->
     for (c in '0'..'9') t[c.code] = true
     for (c in 'a'..'z') t[c.code] = true
     for (c in 'A'..'Z') t[c.code] = true

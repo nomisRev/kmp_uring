@@ -326,8 +326,21 @@ internal fun hpackLiteral(dst: ByteArray, at: Int, nameIndex: Int, value: ByteAr
     return i + length
 }
 
+/**
+ * Appends a field without indexing (6.2.2) whose name, [name], is not indexed either, and whose value is [value]: the
+ * end. Neither is Huffman-coded. [dst] must have room for `name.size + value.size + 11` bytes.
+ */
+internal fun hpackField(dst: ByteArray, at: Int, name: ByteArray, value: ByteArray): Int {
+    var i = hpackInteger(dst, at, 4, 0, 0)
+    i = hpackInteger(dst, i, 7, 0, name.size)
+    name.copyInto(dst, i)
+    i = hpackInteger(dst, i + name.size, 7, 0, value.size)
+    value.copyInto(dst, i)
+    return i + value.size
+}
+
 /** Appends a field without indexing whose name is static entry [nameIndex] and whose value is [value] in decimal. */
-internal fun hpackNumber(dst: ByteArray, at: Int, nameIndex: Int, value: Int): Int {
+internal fun hpackNumber(dst: ByteArray, at: Int, nameIndex: Int, value: Long): Int {
     var digits = 1
     var v = value
     while (v >= 10) {

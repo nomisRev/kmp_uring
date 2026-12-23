@@ -193,5 +193,5 @@ native memory, client allocations and other threads. See the [allocation and
 throughput comparison](../results/20261220T201505Z-uring-coroutines/summary.md) for the Native
 measurements and limitations. Handlers that do not read can still take all of a ring's provided
 buffers, `recvBuffers / recvBuffersPerConnection` connections of them, and the application must
-bound its own staged output and concurrency. A new connection allocates about 1840 bytes on the
-JVM, 1744 before TLS.
+bound its own staged output and concurrency. A new connection allocates about 2030 bytes on the
+JVM: 1980 before streamed responses, 1744 before TLS.

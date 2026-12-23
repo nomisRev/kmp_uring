@@ -70,6 +70,8 @@ fun main() {
     timeouts()
     bodies()
     largeBodies()
+    fields()
+    streamedResponses()
     println("HTTP checks passed")
 }
 
@@ -461,6 +463,153 @@ private fun bodies() {
         check(after in 250.milliseconds..1500.milliseconds) { "408 after $after" }
     }
     runBlocking { check(server.stop(5.seconds, 10.seconds)) }
+}
+
+private fun String.bytes() = encodeToByteArray()
+
+// A response's own fields: tokens in lower case, values without CR, LF or NUL and not blank at their ends, and none
+// that the server writes itself or that are a connection's.
+private fun fields() {
+    fun refused(name: String, value: String) = runCatching { HttpFields().add(name.bytes(), value.bytes()) }.exceptionOrNull() is IllegalArgumentException
+    for ((name, value) in listOf(
+        "Cache-Control" to "a", "" to "a", "a b" to "a", ":status" to "200", "a:" to "b", "x" to "a\r\nb", "x" to "a\nb",
+        "x" to "a\u0000b", "x" to " a", "x" to "a\t", "x" to "\u007f", "content-length" to "1", "content-type" to "a",
+        "date" to "a", "transfer-encoding" to "chunked", "connection" to "close", "keep-alive" to "1", "upgrade" to "h2c",
+        "te" to "trailers", "proxy-connection" to "a",
+    )) check(refused(name, value)) { "the field ${name}: $value is taken" }
+    val fields = HttpFields().add("x".bytes(), "".bytes()).add("x".bytes(), "a b\tc\u00ff".bytes())
+    check(fields.size == 2 && fields.clear().size == 0)
+    // Room beyond the first 8.
+    repeat(20) { fields.add("x-$it".bytes(), "$it".bytes()) }
+    check(fields.size == 20)
+}
+
+// Streamed responses (RFC 9112, 7.1): chunked with their trailers, of a length, until the connection closes for
+// HTTP/1.0, the head only for HEAD, sent when the handler flushes or 64 KiB waits, and cut short when the handler
+// fails. And the fields of a response, none of them in a 204 or 304 that has no content.
+private fun streamedResponses() {
+    val type = "text/plain".bytes()
+    val announce = HttpFields().add("trailer".bytes(), "x-sum".bytes())
+    val own = HttpFields().add("cache-control".bytes(), "no-store".bytes()).add("x-a".bytes(), "b\tc".bytes())
+    val etag = HttpFields().add("etag".bytes(), "\"a\"".bytes())
+    val big = ByteArray(10_000) { (it % 251).toByte() }
+    val failed = CountDownLatch(1)
+    val server = Server(UringConfig(port = 0)) {
+        it.serveHttp { request, response ->
+            fun path(p: String) = request.pathEquals(p.bytes())
+            when {
+                path("/chunks") -> response.stream(200, type) { body ->
+                    for (part in listOf("hello", " ", "world", "")) body.write(part.bytes())
+                }
+                path("/trailers") -> response.stream(200, null, headers = announce) { body ->
+                    body.write("abc".bytes())
+                    body.trailers(HttpFields().add("x-sum".bytes(), "3".bytes()))
+                    check(runCatching { body.write("d".bytes()) }.exceptionOrNull() is IllegalStateException)
+                }
+                path("/length") -> response.stream(200, null, contentLength = 6) { body ->
+                    body.write("abc".bytes())
+                    check(runCatching { body.write("defg".bytes()) }.exceptionOrNull() is IllegalStateException)
+                    body.write("def".bytes())
+                    body.trailers(HttpFields().add("x-sum".bytes(), "6".bytes()))
+                }
+                path("/short") -> response.stream(200, null, contentLength = 6) { body -> body.write("abc".bytes()) }
+                path("/fail") -> response.stream(200, null) { body ->
+                    body.write("abc".bytes())
+                    body.flush()
+                    failed.countDown()
+                    throw HttpException(500, "failed after the head")
+                }
+                path("/large") -> response.stream(200, null) { body -> repeat(100) { body.write(big) } }
+                path("/flushed") -> response.stream(200, null) { body ->
+                    body.write("1".bytes())
+                    body.flush()
+                    delay(300)
+                    body.write("2".bytes())
+                }
+                path("/return") -> {
+                    response.stream(200, null) { body ->
+                        body.write("abc".bytes())
+                        // Out of the handler from inside the block: the body ends all the same.
+                        return@serveHttp
+                    }
+                }
+                path("/204") -> response.respond(204, null, EMPTY)
+                path("/stream204") -> response.stream(204, null) { body -> body.write(EMPTY) }
+                path("/304") -> response.respond(304, null, EMPTY, etag)
+                path("/own") -> response.respond(200, null, OK, own)
+                else -> response.respond(200, null, OK)
+            }
+        }
+    }.started()
+    fun open() = Socket("127.0.0.1", server.port).apply { soTimeout = 5000 }
+    fun exchange(text: String): String = open().use { socket ->
+        socket.send(text)
+        socket.shutdownOutput()
+        String(socket.getInputStream().readAllBytes(), Charsets.ISO_8859_1).dated()
+    }
+    fun get(path: String, version: String = "1.1", method: String = "GET") = "$method $path HTTP/$version\r\nHost: a\r\n\r\n"
+    val head = "HTTP/1.1 200 OK\r\n$DATE"
+    val chunked = "Transfer-Encoding: chunked\r\n\r\n"
+
+    check(exchange(get("/chunks") + GET) == "${head}Content-Type: text/plain\r\n${chunked}5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n\r\n$KEPT")
+    check(exchange(get("/chunks", version = "1.0") + GET) == "${head}Content-Type: text/plain\r\nConnection: close\r\n\r\nhello world")
+    check(exchange(get("/chunks", method = "HEAD") + GET) == "${head}Content-Type: text/plain\r\n$chunked$KEPT")
+    check(exchange(get("/trailers") + GET) == "${head}trailer: x-sum\r\n${chunked}3\r\nabc\r\n0\r\nx-sum: 3\r\n\r\n$KEPT")
+    check(exchange(get("/length") + GET) == "${head}Content-Length: 6\r\n\r\nabcdef$KEPT")
+    check(exchange(get("/length", method = "HEAD") + GET) == "${head}Content-Length: 6\r\n\r\n$KEPT")
+    check(exchange(get("/return") + GET) == "${head}${chunked}3\r\nabc\r\n0\r\n\r\n$KEPT")
+    check(exchange(get("/204") + GET) == "HTTP/1.1 204 No Content\r\n$DATE\r\n$KEPT")
+    check(exchange(get("/stream204") + GET) == "HTTP/1.1 204 No Content\r\n$DATE\r\n$KEPT")
+    check(exchange(get("/304") + GET) == "HTTP/1.1 304 Not Modified\r\n${DATE}etag: \"a\"\r\n\r\n$KEPT")
+    check(exchange(get("/own") + GET) == "${head}cache-control: no-store\r\nx-a: b\tc\r\nContent-Length: 2\r\n\r\nok$KEPT")
+
+    // A handler that fails once its head is out: the connection ends where the body is, without the last chunk.
+    check(exchange(get("/fail") + GET) == "${head}${chunked}3\r\nabc\r\n")
+    check(failed.await(1, TimeUnit.SECONDS))
+    // One that writes less than its Content-Length fails, and the response does not end either.
+    val err = System.err
+    val captured = java.io.ByteArrayOutputStream()
+    System.setErr(java.io.PrintStream(captured, true))
+    val short = try {
+        exchange(get("/short") + GET).also {
+            // Reported as the connection fails, which may be after the client sees it end.
+            val until = TimeSource.Monotonic.markNow() + 2.seconds
+            while ("3 bytes before its Content-Length" !in captured.toString() && until.hasNotPassedNow()) Thread.sleep(10)
+        }
+    } finally {
+        System.setErr(err)
+    }
+    check("${head}Content-Length: 6\r\n\r\nabc".startsWith(short)) { short }
+    check("3 bytes before its Content-Length" in captured.toString()) { captured.toString() }
+
+    // A megabyte in writes of 10 000 bytes, in chunks of them.
+    val large = exchange(get("/large") + GET)
+    check(large.startsWith("$head$chunked") && large.endsWith("0\r\n\r\n$KEPT")) { large.take(200) }
+    var at = head.length + chunked.length
+    val body = java.io.ByteArrayOutputStream()
+    while (true) {
+        val end = large.indexOf("\r\n", at)
+        val size = large.substring(at, end).toInt(16)
+        if (size == 0) break
+        body.write(large.substring(end + 2, end + 2 + size).toByteArray(Charsets.ISO_8859_1))
+        check(large.startsWith("\r\n", end + 2 + size))
+        at = end + 4 + size
+    }
+    check(body.toByteArray().contentEquals(ByteArray(1_000_000) { big[it % big.size] }))
+
+    // What is flushed goes out while the handler waits.
+    open().use { socket ->
+        val start = TimeSource.Monotonic.markNow()
+        socket.send(get("/flushed"))
+        val first = "$head${chunked}1\r\n1\r\n"
+        val got = socket.getInputStream().readNBytes(first.length)
+        check(String(got, Charsets.ISO_8859_1).dated() == first)
+        check(start.elapsedNow() < 250.milliseconds) { "the first chunk after ${start.elapsedNow()}" }
+        val rest = "1\r\n2\r\n0\r\n\r\n"
+        check(String(socket.getInputStream().readNBytes(rest.length)) == rest)
+        check(start.elapsedNow() >= 300.milliseconds)
+    }
+    runBlocking { check(server.stop(5.seconds, 5.seconds)) }
 }
 
 // A body much larger than the input buffers, read where it lies, of a length and chunked, over one connection; the
