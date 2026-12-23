@@ -42,18 +42,20 @@ echo -n '1000 connections:  '; oha --no-tui --json -n 20000 -c 1000 http://127.0
 echo -n 'HTTP/2:            '; curl -s --http2-prior-knowledge -w ' %{http_version} %{http_code}\n' localhost:8080/plaintext
 echo -n 'HTTP/2 HEAD:       '; curl -s --http2-prior-knowledge -I localhost:8080/plaintext | tr -d '\r' | tr '\n' ' '; echo
 echo -n '10 x 100 streams:  '; oha --no-tui --json --http2 -n 20000 -c 10 -p 100 http://127.0.0.1:8080/users/42 | jq -c '.statusCodeDistribution'
+# What s_client prints, which may hold what the server sent, as the SETTINGS frame of HTTP/2 with its NUL bytes: grep
+# reads it with -a, or it would find a binary file and print nothing.
 tls() { timeout 5 openssl s_client -connect 127.0.0.1:8443 \"\$@\" 2>&1; }
 echo -n 'HTTPS HTTP/2:      '; curl -sk --http2 -w ' %{http_version} %{http_code}\n' https://localhost:8443/plaintext
 echo -n 'HTTPS HTTP/1.1:    '; curl -sk --http1.1 -w ' %{http_version} %{http_code}\n' https://localhost:8443/plaintext
 echo -n 'HTTPS uploads:     '; upload -k --http2 https://localhost:8443/echo | tr '\n' ' '; upload -k --http1.1 https://localhost:8443/echo
-echo -n 'TLS 1.3, ALPN:     '; sleep 0.2 | tls -alpn h2,http/1.1 -sess_out /tmp/session | grep -E '^(New|ALPN)' | tr '\n' ' '; echo
-echo -n 'resumed:           '; sleep 0.2 | tls -sess_in /tmp/session | grep -E '^(New|Reused)'
-echo -n 'TLS 1.2:           '; sleep 0.2 | tls -tls1_2 | grep -E '^New'
+echo -n 'TLS 1.3, ALPN:     '; sleep 0.2 | tls -alpn h2,http/1.1 -sess_out /tmp/session | grep -aE '^(New|ALPN)' | tr '\n' ' '; echo
+echo -n 'resumed:           '; sleep 0.2 | tls -sess_in /tmp/session | grep -aE '^(New|Reused)'
+echo -n 'TLS 1.2:           '; sleep 0.2 | tls -tls1_2 | grep -aE '^New'
 # Security level 0 lets the client offer what the server is to refuse.
-echo -n 'TLS 1.1:           '; sleep 0.2 | tls -tls1_1 -cipher DEFAULT:@SECLEVEL=0 | grep -oE 'alert protocol version|^New.*' | head -1
-echo -n 'CBC on TLS 1.2:    '; sleep 0.2 | tls -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA | grep -oE 'alert handshake failure|^New.*' | head -1
-echo -n 'ffdhe8192:         '; sleep 0.2 | tls -tls1_3 -groups ffdhe8192 | grep -oE 'alert handshake failure|^New, TLS.*' | head -1
-echo -n 'renegotiation:     '; (sleep 0.3; echo R; sleep 0.3) | tls -tls1_2 | grep -oE 'RENEGOTIATING|no renegotiation' | tr '\n' ' '; echo
+echo -n 'TLS 1.1:           '; sleep 0.2 | tls -tls1_1 -cipher DEFAULT:@SECLEVEL=0 | grep -aoE 'alert protocol version|^New.*' | head -1
+echo -n 'CBC on TLS 1.2:    '; sleep 0.2 | tls -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA | grep -aoE 'alert handshake failure|^New.*' | head -1
+echo -n 'ffdhe8192:         '; sleep 0.2 | tls -tls1_3 -groups ffdhe8192 | grep -aoE 'alert handshake failure|^New, TLS.*' | head -1
+echo -n 'renegotiation:     '; (sleep 0.3; echo R; sleep 0.3) | tls -tls1_2 | grep -aoE 'RENEGOTIATING|no renegotiation' | tr '\n' ' '; echo
 echo -n 'HTTP to 8443:      '; curl -s -o /dev/null -w '%{http_code}' http://localhost:8443/plaintext; echo \" exit \$?\"
 echo -n 'HTTPS 1000 conns:  '; oha --no-tui --json --insecure -n 20000 -c 1000 https://127.0.0.1:8443/users/42 | jq -c '.statusCodeDistribution'
 echo -n 'HTTPS 10 x 100:    '; oha --no-tui --json --insecure --http2 -n 20000 -c 10 -p 100 https://127.0.0.1:8443/users/42 | jq -c '.statusCodeDistribution'
