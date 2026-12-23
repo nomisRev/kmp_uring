@@ -106,7 +106,7 @@ jobs:
   edge:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -125,6 +125,8 @@ jobs:
           exit "$status"
       - run: scripts/h1spec.sh
       - run: scripts/hpack-test-case.sh
+      # A short soak, on the runner's four CPUs: two for the server, two for the load.
+      - run: SERVER_CPUS=0-1 CLIENT_CPUS=2-3 ROUNDS=3 SECONDS_EACH=5 scripts/soak.sh
 
   fuzz:
     needs: build

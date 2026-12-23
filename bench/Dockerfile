@@ -13,3 +13,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends xz-utils && rm 
     && arch=$(uname -m) \
     && curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-${arch}-linux.tar.xz" \
        | tar -xJ -C /opt && ln -s /opt/wasmtime-v${WASMTIME_VERSION}-${arch}-linux/wasmtime /usr/local/bin/wasmtime && wasmtime --version
+# h2load, for scripts/soak.sh.
+RUN apt-get update && apt-get install -y --no-install-recommends nghttp2-client && rm -rf /var/lib/apt/lists/* && h2load --version

@@ -87,6 +87,15 @@ table's ring exactly full, its tail is left past the end, and the next field add
 ArrayIndexOutOfBoundsException in `jdk.internal.net.http.hpack.SimpleHeaderTable$CircularBuffer`. Two blocks show it:
 `400000400000` adds two empty fields of 32 octets, then `3f246500` sets the table to 67 octets and adds a third.
 
+`scripts/soak.sh` runs rounds of load of every kind with h2load and oha: HTTP/1.1 pipelined and HTTP/2, over cleartext
+and TLS, a thousand connections at once, timers, uploads of 256 KiB echoed back, and a connection or a TLS handshake per
+request. Each load stops with requests in flight. Between rounds the server is left alone past its linger and sampled.
+In ten rounds of 10 s a load, uring-native served 779 million requests and uring-jvm 2.0 billion, none failed, their
+file descriptors at rest stayed the same, and from the second round to the last their resident memory grew by 8 MiB (to
+340) and 13 MiB (to 1477, with a heap of 1 GiB). With checked memory the JVM served 408 million more in five rounds
+without a violation. Most of what Native holds at rest is its receive buffers, mapped at start: 32 MiB a ring, and the
+app runs eight. CI runs three rounds of 5 s.
+
 The same port serves HTTP/2 over cleartext to clients that start with its preface (prior knowledge, RFC 9113). Each
 stream's handler runs in its own coroutine on the connection's ring, and a writer coroutine sends what they write
 within the flow-control windows. HPACK (RFC 7541) decodes into native memory; responses are encoded without the
@@ -167,9 +176,9 @@ A client remains unimplemented.
 Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does) and JDK 25 for the build. The commands
 below are for arm64. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds: `scripts/servers.sh` runs the
 binaries of the machine's architecture. Docker on an arm64 Mac runs x86-64 through Rosetta, which has no io_uring, so
-`.github/workflows/x86-64.yml` runs the checks, `edge.sh`, `h2spec.sh`, `h1spec.sh`, `hpack-test-case.sh` and each
-fuzz target on GitHub's x86-64 runners: two minutes a target after a push, 15 after one whose message says
-`[long fuzz]`.
+`.github/workflows/x86-64.yml` runs the checks, `edge.sh`, `h2spec.sh`, `h1spec.sh`, `hpack-test-case.sh`, a short
+`soak.sh` and each fuzz target on GitHub's x86-64 runners: two minutes a target after a push, 15 after one whose message
+says `[long fuzz]`.
 
 ```sh
 scripts/fetch-kron.sh
