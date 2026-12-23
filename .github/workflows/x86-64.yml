@@ -125,8 +125,10 @@ jobs:
           exit "$status"
       - run: scripts/h1spec.sh
       - run: scripts/hpack-test-case.sh
-      # A short soak, on the runner's four CPUs: two for the server, two for the load.
-      - run: SERVER_CPUS=0-1 CLIENT_CPUS=2-3 ROUNDS=3 SECONDS_EACH=5 scripts/soak.sh
+      # A short soak, with half the runner's CPUs (two, for a private repository) for the server and half for the load.
+      - run: |
+          half=$(( $(nproc) / 2 ))
+          SERVER_CPUS=0-$(( half - 1 )) CLIENT_CPUS=$half-$(( 2 * half - 1 )) ROUNDS=3 SECONDS_EACH=5 scripts/soak.sh
 
   fuzz:
     needs: build
