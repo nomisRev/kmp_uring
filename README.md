@@ -128,8 +128,8 @@ A handler answers with `response.respond(status, contentType, body)`, or streams
 `response.stream(status, contentType, contentLength) { body -> ... }`: `body.write` copies into the connection's output,
 which goes out on `body.flush()` and whenever 64 KiB waits, and the response ends when the block returns. Without a
 length, HTTP/1.1 sends chunks (RFC 9112, 7.1), HTTP/1.0 closes the connection after the body, and HTTP/2 sends DATA as
-the flow-control windows let it, the handler waiting for them, as for at most 1 MiB queued on the connection.
-`respond` over HTTP/2 waits for that 1 MiB too, and HTTP/1.1 sends the responses to pipelined requests whenever 64 KiB
+the flow-control windows let it, the handler waiting for them, as for at most 256 KiB queued on the connection.
+`respond` over HTTP/2 waits for those 256 KiB too, and HTTP/1.1 sends the responses to pipelined requests whenever 64 KiB
 of them waits, so that neither holds the responses to many requests at once. The `contentType` is a field value, and
 one with a CR, LF or NUL throws.
 `body.trailers(fields)` ends the body with trailer fields: in the last chunk over HTTP/1.1, in a HEADERS frame over

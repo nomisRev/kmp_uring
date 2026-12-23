@@ -1,7 +1,7 @@
 # The checks on x86-64, which an arm64 Mac cannot run: Rosetta has no io_uring. The suites run as scripts/check-uring.sh
 # runs them, each with a JDK on a runner of its own, then edge.sh, h2spec.sh and h1spec.sh against the Native and JVM
-# servers, hpack-test-case.sh, and each fuzz target of fuzz.sh on a runner of its own: for two minutes after a push, 15
-# after one whose message says [long fuzz], for as long as a manual run asks.
+# servers, hpack-test-case.sh, attack.sh on each server, and each fuzz target of fuzz.sh on a runner of its own: for two
+# minutes after a push, 15 after one whose message says [long fuzz], for as long as a manual run asks.
 name: x86-64
 on:
   push:
@@ -129,6 +129,32 @@ jobs:
       - run: |
           half=$(( $(nproc) / 2 ))
           SERVER_CPUS=0-$(( half - 1 )) CLIENT_CPUS=$half-$(( 2 * half - 1 )) ROUNDS=3 SECONDS_EACH=5 scripts/soak.sh
+
+  # Every attack of attack.sh, on a runner for each server, with half the runner's CPUs for the server and half for the
+  # attacks. The JVM's also with checked memory.
+  attacks:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - server: uring-native
+          - server: uring-jvm
+          - server: uring-jvm
+            checked: -During.checkMemory=true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: chmod +x uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
+      - run: docker build -q -t uring-bench bench
+      - run: |
+          half=$(( $(nproc) / 2 ))
+          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' SERVER_CPUS=0-$(( half - 1 )) \
+            CLIENT_CPUS=$half-$(( 2 * half - 1 )) scripts/attack.sh
 
   fuzz:
     needs: build

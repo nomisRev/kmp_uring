@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import uring.NativeMemory
 import uring.TcpConnection
 import uring.copyMemory
@@ -98,7 +99,18 @@ private const val DEFAULT_WINDOW = 65535L
 private const val MAX_WINDOW = 0x7FFFFFFFL
 private const val MAX_STREAMS = 100
 private const val MAX_BLOCK = 64 * 1024 // a header block, compressed, across its CONTINUATION frames
-private const val MAX_BACKLOG = 1 shl 20 // output that waits for the peer before input is read again
+private const val CARRY_START = 4096 // what holds a frame split across chunks at first, a page
+private const val MAX_BACKLOG = 256 * 1024 // output that waits for the peer before input is read again
+private const val SIDE_KEPT = 16384 // what a connection keeps of the buffer for output written while it sends
+private const val SIDE_MAX = MAX_BACKLOG + 65536 // what that buffer doubles to at most, past which it grows by need
+// Frames that answer the client's (SETTINGS and PING acknowledgements, RST_STREAM) in the output that waits for the
+// client: past this many when the output is full, the client floods the connection with frames that need them, and the
+// connection ends (CVE-2019-9512, 9514 and 9515). Go's server has the same limit.
+private const val MAX_QUEUED_CONTROL = 10_000
+private const val IDLE_KEPT = 4 // streams a connection keeps for the next ones once it has none open
+// Chunks read one after the other before the reader lets the ring's other connections go first: input that has queued
+// up, as from a client that floods, is not all handled in one turn of the ring, while new connections wait.
+private const val CHUNKS_A_TURN = 4
 private const val CONNECTION_WINDOW = MAX_STREAMS * DEFAULT_WINDOW // as much as all streams may keep at once
 private const val REFUND_AT = 16384 // what a handler reads of a body before the windows are opened by as much
 private const val CHUNK = 16384 // what a stream keeps of a body is taken in chunks of this size, as DATA comes
@@ -243,8 +255,10 @@ internal class Http2Connection(
     private val scope = CoroutineScope(context + children)
     private val decoder = HpackDecoder()
 
-    // The fields of header blocks that serve no request: trailers, and refused or ignored streams.
-    private val discarded = HeaderList()
+    // The fields of header blocks that serve no request: trailers, and refused or ignored streams. Mapped when one
+    // comes, as most connections have none.
+    private var discardedFields: HeaderList? = null
+    private val discarded: HeaderList get() = discardedFields ?: HeaderList().also { discardedFields = it }
 
     // What the client's settings allow (6.5.2), and the connection's window for what the server sends (6.9).
     private var initialWindow = DEFAULT_WINDOW
@@ -299,9 +313,11 @@ internal class Http2Connection(
     private var blockLength = 0
     private var blockCapacity = 0
 
-    // A frame split across chunks, put together.
+    // A frame split across chunks, put together. It grows with what has come of the frame, so that a client that
+    // sends a frame's first bytes makes the connection hold no more than a page.
     private var carry = 0L
     private var carryLength = 0
+    private var carryCapacity = 0
 
     // Output written while the writer sends the connection's buffer.
     private var flushing = false
@@ -310,6 +326,11 @@ internal class Http2Connection(
     private var sideCapacity = 0
     private var writerIdle: CancellableContinuation<Unit>? = null
     private var readerWaits: CancellableContinuation<Unit>? = null
+
+    // Answers to the client's frames written since the last send began, and whether they went past MAX_QUEUED_CONTROL.
+    // A flooded connection ends at once, as the client would not read the GOAWAY, and reads no more.
+    private var queuedControl = 0
+    private var flooded = false
 
     // DATA waits in the output or goes out. While it does the connection is not idle, however slowly the client reads:
     // UringConfig.sendTimeout ends one that reads nothing.
@@ -334,7 +355,7 @@ internal class Http2Connection(
             ended = true
             while (streams.isNotEmpty()) streams.last().let { it.job?.cancel(); close(it, reset = false) }
             try {
-                if (completed) {
+                if (completed && !flooded) {
                     outputDone = true
                     wake()
                     writer.join()
@@ -343,6 +364,8 @@ internal class Http2Connection(
                 children.cancel()
                 withContext(NonCancellable) { children.join() }
                 free()
+                // Ended without a linger, in which the input would be read and dropped.
+                if (flooded) context.job.cancel()
             }
         }
     }
@@ -350,7 +373,12 @@ internal class Http2Connection(
     // --- Reading ----------------------------------------------------------------------------------------------
 
     private suspend fun read() {
+        var chunks = 0
         while (true) {
+            if (++chunks > CHUNKS_A_TURN) {
+                chunks = 1
+                yield()
+            }
             if (!connection.receive(stopOnShutdown = goAwayStream < 0)) {
                 // Idle for too long: the streams still open wait on the client too.
                 if (connection.inputExpired) {
@@ -368,6 +396,10 @@ internal class Http2Connection(
             connection.release()
             if (ended || goAwayStream >= 0 && streams.isEmpty()) return
             if (backlogged()) {
+                if (queuedControl > MAX_QUEUED_CONTROL) {
+                    flooded = true
+                    return connectionError(ENHANCE_YOUR_CALM)
+                }
                 wake()
                 suspendCancellableCoroutine { readerWaits = it }
             }
@@ -398,7 +430,10 @@ internal class Http2Connection(
 
     // Adds bytes from [from] to the frame in the carry, and handles the frame once it is whole: how many it took.
     private fun assemble(from: Long, available: Int): Int {
-        if (carry == 0L) carry = NativeMemory.allocate((FRAME_HEADER + MAX_FRAME).toLong())
+        if (carry == 0L) {
+            carry = NativeMemory.allocate(CARRY_START.toLong())
+            carryCapacity = CARRY_START
+        }
         var taken = 0
         if (carryLength < FRAME_HEADER) {
             taken = minOf(FRAME_HEADER - carryLength, available)
@@ -412,6 +447,14 @@ internal class Http2Connection(
         }
         val whole = FRAME_HEADER + length24(carry)
         val n = minOf(whole - carryLength, available - taken)
+        if (carryLength + n > carryCapacity) {
+            val capacity = minOf(maxOf(2 * carryCapacity, carryLength + n), FRAME_HEADER + MAX_FRAME)
+            val bigger = NativeMemory.allocate(capacity.toLong())
+            copyMemory(carry, bigger, carryLength)
+            NativeMemory.free(carry, carryCapacity.toLong())
+            carry = bigger
+            carryCapacity = capacity
+        }
         copyMemory(from + taken, carry + carryLength, n)
         carryLength += n
         if (carryLength == whole) {
@@ -749,6 +792,7 @@ internal class Http2Connection(
         val out = reserve(FRAME_HEADER)
         frameHeader(out, 0, SETTINGS, ACK, 0)
         commit(FRAME_HEADER)
+        queuedControl++
         resume()
     }
 
@@ -766,6 +810,7 @@ internal class Http2Connection(
         frameHeader(out, 8, PING, ACK, 0)
         copyMemory(payload, out + FRAME_HEADER, 8)
         commit(FRAME_HEADER + 8)
+        queuedControl++
     }
 
     // 6.9
@@ -939,7 +984,7 @@ internal class Http2Connection(
             if (--handling == 0 && !ended && !dataOut) connection.setInputDeadline(timeouts.idle)
             if (s.closed) {
                 closedRunning--
-                idle.add(s)
+                retire(s)
             } else if (s.localClosed && !ended) cutShort(s)
         }
     }
@@ -1221,6 +1266,15 @@ internal class Http2Connection(
 
     // --- Streams ----------------------------------------------------------------------------------------------
 
+    // A stream done with goes back to [idle]. Once none is open, the connection keeps IDLE_KEPT of them: a burst of
+    // streams leaves no more behind for as long as the connection waits.
+    private fun retire(s: Http2Stream) {
+        idle.add(s)
+        if (handling == 0 && streams.isEmpty()) {
+            while (idle.size > IDLE_KEPT) idle.removeAt(idle.size - 1).fields.free()
+        }
+    }
+
     private fun find(id: Int): Http2Stream? {
         for (s in streams) if (s.id == id) return s
         return null
@@ -1249,7 +1303,7 @@ internal class Http2Connection(
             wakeBody(s)
         } else {
             dropBody(s)
-            idle.add(s)
+            retire(s)
         }
         // After a GOAWAY, the connection ends with its last stream. The reader may be waiting for input: a PING
         // brings some.
@@ -1276,7 +1330,10 @@ internal class Http2Connection(
 
     // 5.4.2
     private fun streamError(id: Int, code: Int) {
-        if (!ended) rst(id, code)
+        if (!ended) {
+            rst(id, code)
+            queuedControl++
+        }
         val s = find(id)
         if (s == null) return remember(id, reset = true)
         s.job?.cancel()
@@ -1330,7 +1387,7 @@ internal class Http2Connection(
         if (!flushing) return connection.reserve(n)
         require(n >= 0 && n <= Int.MAX_VALUE - sideLength)
         if (sideLength + n > sideCapacity) {
-            val capacity = maxOf(minOf(2L * sideCapacity, Int.MAX_VALUE.toLong()).toInt(), sideLength + n, 16384)
+            val capacity = maxOf(minOf(2 * sideCapacity, SIDE_MAX), sideLength + n, SIDE_KEPT)
             val bigger = NativeMemory.allocate(capacity.toLong())
             if (side != 0L) {
                 copyMemory(side, bigger, sideLength)
@@ -1364,6 +1421,12 @@ internal class Http2Connection(
                     copyMemory(side, out, sideLength)
                     connection.commit(sideLength)
                     sideLength = 0
+                    // Grown for a burst, it is not kept for the rest of the connection.
+                    if (sideCapacity > SIDE_KEPT) {
+                        NativeMemory.free(side, sideCapacity.toLong())
+                        side = 0
+                        sideCapacity = 0
+                    }
                 }
                 if (connection.pendingOutput + sideLength < MAX_BACKLOG / 2) {
                     readerWaits?.let {
@@ -1390,6 +1453,7 @@ internal class Http2Connection(
                 }
                 if (dataOut && handling == 0 && !ended) connection.setInputDeadline(Duration.INFINITE)
                 flushing = true
+                queuedControl = 0
                 try {
                     connection.flush()
                 } finally {
@@ -1409,8 +1473,8 @@ internal class Http2Connection(
     private fun free() {
         for (s in idle) s.fields.free()
         idle.clear()
-        discarded.free()
-        if (carry != 0L) NativeMemory.free(carry, (FRAME_HEADER + MAX_FRAME).toLong())
+        discardedFields?.free()
+        if (carry != 0L) NativeMemory.free(carry, carryCapacity.toLong())
         if (block != 0L) NativeMemory.free(block, blockCapacity.toLong())
         if (side != 0L) NativeMemory.free(side, sideCapacity.toLong())
         while (freeCount > 0) NativeMemory.free(freeChunks[--freeCount], CHUNK.toLong())

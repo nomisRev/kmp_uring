@@ -49,7 +49,8 @@ class Proactor internal constructor(
 
     // A reference to the server's TLS context, given back when the loop ends.
     private var tls: TlsContext? = null
-    private val tlsHandler: suspend (TcpConnection) -> Unit = { it.serveTls(tls!!, handler) }
+    private val currentTls: () -> TlsContext = { tls!! }
+    private val tlsHandler: suspend (TcpConnection) -> Unit = { it.serveTls(currentTls, handler) }
 
     // One page for what the kernel reads or writes on the side: the eventfd's read (0) and write (8) values, the
     // timespec of an accept retry (16) and the result of an ioctl (32). OpenSSL writes the ALPN choice at 48. The
@@ -543,7 +544,8 @@ class Proactor internal constructor(
 
     // Checked memory pools none: a buffer used after it was given back is then caught.
     internal fun giveWriteBuffer(address: Long, size: Int) {
-        if (size == config.writeBufferSize && writeBuffers.size < 1024 && !memoryChecked) writeBuffers.addLast(address)
+        // The last given is the next taken, while its lines may still be in a cache.
+        if (size == config.writeBufferSize && writeBuffers.size < 1024 && !memoryChecked) writeBuffers.addFirst(address)
         else Linux.free(address, size.toLong())
     }
 

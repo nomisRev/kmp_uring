@@ -491,8 +491,9 @@ class TcpConnection internal constructor(
             return
         }
         outLength = 0
-        // A buffer that grew for large output is not kept for the rest of the connection.
-        if (outCapacity > proactor.writeBufferSize) {
+        // The buffer goes back to the ring, so that a connection that waits holds none: one that grew is freed there.
+        // Over TLS, a flush may have sent only what OpenSSL wrote, with no buffer taken.
+        if (out != 0L) {
             proactor.giveWriteBuffer(out, outCapacity)
             out = 0
             outCapacity = 0
@@ -557,19 +558,22 @@ class TcpConnection internal constructor(
 
     // --- TLS --------------------------------------------------------------------------------------------------
 
-    /** The body of a connection on a TLS server: the handshake, [handler], then close_notify (RFC 8446, 6.1). */
-    internal suspend fun serveTls(context: TlsContext, handler: suspend (TcpConnection) -> Unit) {
-        val t = TlsSession(context, proactor)
-        tls = t
-        endDeadline = proactor.deadline(context.handshakeMillis)
+    /**
+     * The body of a connection on a TLS server: the handshake, [handler], then close_notify (RFC 8446, 6.1). OpenSSL's
+     * SSL object, some 40 KiB, waits for the first bytes of the ClientHello, so that a connection that sends nothing
+     * costs about what it does without TLS. It takes the server's [context] of then, which a reload may have replaced.
+     */
+    internal suspend fun serveTls(context: () -> TlsContext, handler: suspend (TcpConnection) -> Unit) {
+        endDeadline = proactor.deadline(context().handshakeMillis)
         handshaking = true
         val ready = try {
-            handshake(t)
+            firstInput() && handshake(TlsSession(context(), proactor).also { tls = it })
         } finally {
             handshaking = false
             endDeadline = Long.MAX_VALUE
         }
         if (!ready) return
+        val t = tls!!
         handler(this)
         if (done || writeFailed || flushing || t.failure != null || backgroundSendError >= 0) return
         // As without TLS, output the handler did not flush is not sent.
@@ -586,6 +590,21 @@ class TcpConnection internal constructor(
     internal fun handshakeExpired() {
         endDeadline = Long.MAX_VALUE
         if (handshaking && !done) abort()
+    }
+
+    // False when the peer went first, or took too long, or the server stops.
+    private suspend fun firstInput(): Boolean {
+        while (count == 0) {
+            if (eof || isClosing) return false
+            checkOwner()
+            check(!reading)
+            try {
+                awaitIo(write = false, stopOnShutdown = true)
+            } finally {
+                clearReader()
+            }
+        }
+        return true
     }
 
     // False when the peer failed it or went, or took too long, or the server stops first. Its alert is sent then too.

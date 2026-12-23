@@ -307,7 +307,8 @@ private fun withoutTimers(certificate: TestCertificate) {
 }
 
 // A renewed certificate, loaded again from the same files: new handshakes are made with it, a connection made before
-// goes on, and files that do not load leave the server with what it had. A handler can reload too.
+// goes on, and files that do not load leave the server with what it had. A handler can reload too. A connection that
+// had sent nothing yet shakes hands with the new one.
 private fun reload(dir: File, first: TestCertificate) {
     val second = TestCertificate(dir, "renewed")
     val chain = File(dir, "live-chain.pem")
@@ -329,10 +330,14 @@ private fun reload(dir: File, first: TestCertificate) {
         outputStream.write("ping".encodeToByteArray())
         check(inputStream.readNBytes(4).decodeToString() == "ping")
     }
+    val silent = Socket("127.0.0.1", PORT + 4)
     first.connect(PORT + 4, PROTOCOLS).use { before ->
         check(before.line() == "h2")
+        // Accepted before the reload.
+        Thread.sleep(200)
         use(second)
         runBlocking { server.reloadCertificate() }
+        second.connect(PORT + 4, PROTOCOLS, raw = silent).use { check(it.line() == "h2") }
         // Two rings: each makes its handshakes with the new certificate, and ALPN still chooses.
         repeat(4) { second.connect(PORT + 4, PROTOCOLS).use { check(it.line() == "h2") } }
         check(runCatching { first.connect(PORT + 4).use { it.line() } }.exceptionOrNull() is SSLException)
