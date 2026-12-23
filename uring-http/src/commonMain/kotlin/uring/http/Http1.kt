@@ -306,24 +306,25 @@ class ResponseBody @PublishedApi internal constructor(private val response: Http
     /**
      * Ends the body with the trailer [fields] (RFC 9110, 6.5): nothing can be written after them. They go in HTTP/2's
      * last HEADERS, and after HTTP/1.1's last chunk. Without a place for them they are dropped: in a response with a
-     * Content-Length on HTTP/1.1, to an HTTP/1.0 client, and in a response without content.
+     * Content-Length on HTTP/1.1, to an HTTP/1.0 client, and in a response without content. Before the whole
+     * Content-Length was written, it throws IllegalStateException, and the response is cut short as when the block
+     * throws.
      */
     fun trailers(fields: HttpFields) {
         end(fields)
     }
 
     @PublishedApi internal fun finish() {
-        if (!open) return
+        if (open) end(null)
+    }
+
+    private fun end(trailers: HttpFields?) {
+        check(open) { "The body has ended" }
         // A HEAD request's handler need not write what it would send.
         if (remaining > 0 && mode != HttpResponse.NONE) {
             abort()
             throw IllegalStateException("The body ended $remaining bytes before its Content-Length")
         }
-        end(null)
-    }
-
-    private fun end(trailers: HttpFields?) {
-        check(open) { "The body has ended" }
         open = false
         when (mode) {
             HttpResponse.NONE -> return

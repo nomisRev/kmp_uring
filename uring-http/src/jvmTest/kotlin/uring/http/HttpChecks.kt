@@ -513,6 +513,11 @@ private fun streamedResponses() {
                     body.trailers(HttpFields().add("x-sum".bytes(), "6".bytes()))
                 }
                 path("/short") -> response.stream(200, null, contentLength = 6) { body -> body.write("abc".bytes()) }
+                path("/early") -> response.stream(200, null, contentLength = 6) { body ->
+                    body.write("abc".bytes())
+                    val sum = HttpFields().add("x-sum".bytes(), "3".bytes())
+                    check(runCatching { body.trailers(sum) }.exceptionOrNull() is IllegalStateException)
+                }
                 path("/fail") -> response.stream(200, null) { body ->
                     body.write("abc".bytes())
                     body.flush()
@@ -581,6 +586,8 @@ private fun streamedResponses() {
     }
     check("${head}Content-Length: 6\r\n\r\nabc".startsWith(short)) { short }
     check("3 bytes before its Content-Length" in captured.toString()) { captured.toString() }
+    // Trailers before the whole length are refused, and the response is cut short as well.
+    check(exchange(get("/early") + GET) == "${head}Content-Length: 6\r\n\r\nabc")
 
     // A megabyte in writes of 10 000 bytes, in chunks of them.
     val large = exchange(get("/large") + GET)

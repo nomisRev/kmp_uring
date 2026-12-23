@@ -151,7 +151,9 @@ internal class JdkDecoder {
      * entries to as many as fit in the new size at the least, `size / 32`: when a size update leaves room for just the
      * entries it holds, the ring is full, its tail is left one past its end, and the next entry the block adds after
      * evicting (4.4) is put there, out of its bounds. A valid block, such as two entries of 32 octets, a size update to
-     * 67 and an entry of 36, fails with ArrayIndexOutOfBoundsException.
+     * 67 and an entry of 36, fails with ArrayIndexOutOfBoundsException. The failure is told by where it was thrown, so
+     * the JVM must keep the stack traces of exceptions it throws often (-XX:-OmitStackTraceInFastThrow): without, after
+     * some thousands it throws one without a trace, and this is false.
      */
     val broken: Boolean
         get() = refusal.let {

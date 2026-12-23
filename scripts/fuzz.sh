@@ -30,13 +30,14 @@ for target in $targets; do
   rm -f "$dir/$target.log" "$dir/$target.status"
 done
 # One container for all the targets, whose output goes to files in the mount and not through Docker's streams. A
-# target that has not ended a few minutes past its time is killed; an input may take at most 30 seconds.
+# target that has not ended a few minutes past its time is killed; an input may take at most 30 seconds. Exceptions
+# keep their stack traces however often they are thrown: HpackFuzz tells the JDK's own failures by theirs.
 docker run --rm --network none --security-opt seccomp=unconfined -e "TARGETS=$targets" -e "TIME=$time" \
   -e "VERSION=$VERSION" -v "$PWD/$dir:/fuzz" -v "$PWD/uring-http/build/libs:/checks:ro" \
   -v "$PWD/uring-app/build/libs:/app:ro" eclipse-temurin:25-jdk bash -c '
     for target in $TARGETS; do
       {
-        timeout -s KILL $((TIME + 180)) java -Xmx1g -XX:+EnableDynamicAgentLoading --enable-native-access=ALL-UNNAMED \
+        timeout -s KILL $((TIME + 180)) java -Xmx1g -XX:-OmitStackTraceInFastThrow -XX:+EnableDynamicAgentLoading --enable-native-access=ALL-UNNAMED \
           --add-opens java.net.http/jdk.internal.net.http.hpack=ALL-UNNAMED \
           -cp "/fuzz/jazzer-$VERSION/jazzer_standalone.jar:/checks/uring-http-fuzz-hooks.jar:/checks/uring-http-linux-checks.jar:/app/uring-app-all.jar" \
           com.code_intelligence.jazzer.Jazzer --target_class="uring.http.fuzz.$target" \

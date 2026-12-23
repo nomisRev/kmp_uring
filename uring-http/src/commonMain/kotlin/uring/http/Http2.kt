@@ -1086,7 +1086,7 @@ internal class Http2Connection(
         if (s.closed || ended || s.localClosed) return
         if (trailers != null && trailers.size > 0) {
             var room = 0L
-            for (i in 0 until trailers.size) room += trailers.name(i).size + trailers.value(i).size + 11
+            for (i in 0 until trailers.size) room += hpackFieldRoom(trailers.name(i), trailers.value(i))
             require(room <= Int.MAX_VALUE)
             if (head.size < room) head = ByteArray(room.toInt())
             var n = 0
@@ -1109,7 +1109,7 @@ internal class Http2Connection(
     // table. No content-length when [contentLength] is negative.
     private fun responseHead(id: Int, status: Int, contentType: ByteArray?, contentLength: Long, headers: HttpFields?, endStream: Boolean) {
         var room = 32L + IMF_FIXDATE_LENGTH + 20 + (contentType?.size ?: 0)
-        if (headers != null) for (i in 0 until headers.size) room += headers.name(i).size + headers.value(i).size + 11
+        if (headers != null) for (i in 0 until headers.size) room += hpackFieldRoom(headers.name(i), headers.value(i))
         require(room <= Int.MAX_VALUE)
         if (head.size < room) head = ByteArray(room.toInt())
         var n = when (status) {
