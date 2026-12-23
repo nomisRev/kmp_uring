@@ -87,10 +87,14 @@ jobs:
       - run: chmod +x uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
       - run: docker build -q -t uring-bench bench
       - run: scripts/edge.sh
-      # The cleartext port fails one test by design (README), so the summary is read, not the status.
+      # h2spec.sh fails unless the one test that the cleartext port fails by design (README) is the only one. Its
+      # output is long: the summaries are shown, and what failed when the step does.
       - run: |
-          scripts/h2spec.sh > h2spec.txt || true
-          grep -E '^\[|tests, |×' h2spec.txt
+          status=0
+          scripts/h2spec.sh > h2spec.txt || status=$?
+          grep -E '^\[|tests, ' h2spec.txt
+          [ "$status" = 0 ] || awk '/^Failures:/,/^Finished/' h2spec.txt
+          exit "$status"
       - run: scripts/h1spec.sh
       - run: scripts/hpack-test-case.sh
 

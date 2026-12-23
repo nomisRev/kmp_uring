@@ -93,8 +93,9 @@ within the flow-control windows. HPACK (RFC 7541) decodes into native memory; re
 dynamic table or Huffman coding. A connection takes up to 100 streams, and the handlers of reset streams count until
 they end. `Server.stop()` sends GOAWAY and lets the streams already started finish. `scripts/h2spec.sh` runs
 [h2spec](https://github.com/summerwind/h2spec) 2.6.0 against a server: 145 of its 146 tests pass, and in strict mode
-146 of 147. The one failure sends an HTTP/1.1-like line instead of the preface and expects an HTTP/2 GOAWAY; this
-port answers it as HTTP/1.1, with 400. No Upgrade from HTTP/1.1, push or priorities.
+146 of 147. The one failure, http2/3.5/2, sends an HTTP/1.1-like line instead of the preface and expects an HTTP/2
+GOAWAY; this port answers it as HTTP/1.1, with 400. The script fails if any other test fails. No Upgrade from HTTP/1.1,
+push or priorities.
 
 A handler reads a request's body with `request.receiveBody()`, a part at a time where it lies in the receive buffer, so
 an upload of any size needs no buffer of its own, or whole into an array with `readBody(limit)`. Over HTTP/1.1 a body
