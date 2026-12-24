@@ -143,6 +143,7 @@ fun main() {
     framesSplitAnywhere()
     headHasNoContent()
     manyStreams()
+    streamIdsToTheirEnd()
     streamedResponses(streamCancelled)
     backlogHoldsResponses()
     bodyAfterResponse(lateBodies)
@@ -534,6 +535,20 @@ private fun manyStreams() = H2().use { c ->
     check(c.responses(*ids.toIntArray()).all { it.second.text == "Hello, World!" })
 }
 
+// Stream identifiers end at 2^31 - 1 (RFC 9113, 5.1.1): a client may start near there, and the last is answered. A
+// lower one after it is a connection error (5.1.1), and the GOAWAY names the last.
+private fun streamIdsToTheirEnd() = H2().use { c ->
+    c.request(Int.MAX_VALUE - 2, "/plaintext")
+    c.request(Int.MAX_VALUE, "/plaintext")
+    check(c.responses(Int.MAX_VALUE - 2, Int.MAX_VALUE).all { it.second.status == 200 && it.second.text == "Hello, World!" })
+    c.request(Int.MAX_VALUE - 4, "/plaintext")
+    val f = c.next()
+    check(f.type == GOAWAY && int32(f.payload) == Int.MAX_VALUE && int32(f.payload, 4) == 1) {
+        "${f.type}: ${int32(f.payload)} with ${int32(f.payload, 4)}"
+    }
+    check(c.nextOrNull() == null)
+}
+
 // Stopping: a GOAWAY names the last stream, which is still answered; a stream after it is not. An idle connection
 // ends at once.
 private fun stopEndsWithGoAway() {
@@ -787,6 +802,56 @@ private fun secondGoAwayKeepsLastStream() {
         }
         stopper.join()
     }
+}
+
+// Requests on one connection, each with a field that the server's dynamic table takes (RFC 7541, 6.2.1) and one that
+// the request before put there (6.1). About 90 entries fit in its 4096 bytes, so the table turns over again and again.
+// Every thousandth block first empties it with two size updates (6.3). Run by LongChecks.
+internal fun hpackChurn(requests: Int) {
+    val even = "x-even".encodeToByteArray()
+    val odd = "x-odd".encodeToByteArray()
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp { request, response ->
+            response.respond(200, null, "${request.header(even)} ${request.header(odd)}".encodeToByteArray())
+        }
+    }.started()
+    H2().use { c ->
+        // The connection's window at its largest, 2 GiB, for responses of some 15 bytes each.
+        c.windowUpdate(0, Int.MAX_VALUE - 65535)
+        val batch = ByteArrayOutputStream()
+        val expected = HashMap<Int, String>()
+        var n = 0
+        while (n < requests) {
+            batch.reset()
+            expected.clear()
+            val ids = IntArray(minOf(100, requests - n)) { 2 * (n + it) + 1 }
+            for (id in ids) {
+                val block = ByteArrayOutputStream()
+                val emptied = n % 1000 == 0
+                // Size 0, then 4096 again.
+                if (emptied) block.write(byteArrayOf(0x20, 0x3F, 0xE1.toByte(), 0x1F))
+                block.write(requestBlock("GET", "/churn", emptyList()))
+                val name = if (n % 2 == 0) "x-even" else "x-odd"
+                block.write(0x40)
+                block.write(name.length)
+                block.write(name.toByteArray())
+                block.write(n.toString().length)
+                block.write(n.toString().toByteArray())
+                // The request before's, now behind this one's at 62.
+                if (!emptied) block.write(0x80 or 63)
+                val before = if (emptied) "null" else "${n - 1}"
+                expected[id] = if (n % 2 == 0) "$n $before" else "$before $n"
+                batch.write(frameBytes(HEADERS, END_STREAM or END_HEADERS, id, block.toByteArray()))
+                n++
+            }
+            c.out.write(batch.toByteArray())
+            c.out.flush()
+            for ((id, r) in c.responses(*ids)) {
+                check(r.status == 200 && r.text == expected[id]) { "stream $id: ${r.status} ${r.text}, not ${expected[id]}" }
+            }
+        }
+    }
+    runBlocking { check(server.stop(5.seconds)) }
 }
 
 // --- A client ---------------------------------------------------------------------------------------------------

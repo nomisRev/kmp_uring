@@ -1,7 +1,8 @@
 # The checks on x86-64, which an arm64 Mac cannot run: Rosetta has no io_uring. The suites run as scripts/check-uring.sh
-# runs them, each with a JDK on a runner of its own, then edge.sh, h2spec.sh and h1spec.sh against the Native and JVM
-# servers, hpack-test-case.sh, attack.sh on each server, and each fuzz target of fuzz.sh on a runner of its own: for two
-# minutes after a push, 15 after one whose message says [long fuzz], for as long as a manual run asks.
+# runs them with LONG=1, each with a JDK on a runner of its own, then edge.sh, h2spec.sh and h1spec.sh against the
+# Native and JVM servers, hpack-test-case.sh, attack.sh and interop.sh on each server, and each fuzz target of fuzz.sh
+# on a runner of its own: for two minutes after a push, 15 after one whose message says [long fuzz], for as long as a
+# manual run asks.
 name: x86-64
 on:
   push:
@@ -48,7 +49,7 @@ jobs:
   checks:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +62,8 @@ jobs:
           - uring-http:uring.http.HttpChecksKt
           - uring-http:uring.http.Http2ChecksKt
           - uring-http:uring.http.HttpsChecksKt
+          # 60 GiB through three connections, and a million requests through one: minutes, not seconds.
+          - uring-http:uring.http.LongChecksKt
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -71,10 +74,11 @@ jobs:
           suite='${{ matrix.suite }}'
           module=${suite%%:*}
           checked=; [ '${{ matrix.memory }}' = checked ] && checked=-During.checkMemory=true
+          limit=120; case $suite in *LongChecks*) limit=900 ;; esac
           start=$(date +%s)
           docker run --rm --network none --ulimit nofile=400:400 --security-opt seccomp=unconfined \
             -v "$PWD/$module/build/libs:/checks:ro" -v "$PWD/uring-app/build/libs:/app:ro" \
-            eclipse-temurin:${{ matrix.jdk }}-jre timeout 120 java $checked --enable-native-access=ALL-UNNAMED \
+            eclipse-temurin:${{ matrix.jdk }}-jre timeout $limit java $checked --enable-native-access=ALL-UNNAMED \
             -cp "/checks/$module-linux-checks.jar:/app/uring-app-all.jar" "${suite#*:}"
           echo "took $(( $(date +%s) - start )) s"
 
@@ -131,9 +135,9 @@ jobs:
           SERVER_CPUS=0-$(( half - 1 )) CLIENT_CPUS=$half-$(( 2 * half - 1 )) ROUNDS=3 SECONDS_EACH=5 scripts/soak.sh
 
   # Every attack of attack.sh, on a runner for each server, with half the runner's CPUs for the server and half for the
-  # attacks. The JVM's also with checked memory. The server's four rings share two CPUs there with the JVM's threads and
-  # kotlinx.coroutines' timer, so a probe may wait for 3 s there, not 1 s as with four CPUs for the server, and for 5 s
-  # with checked memory, which pools nothing and checks each access.
+  # attacks. The JVM's also with checked memory. The server's four rings share one CPU on a private repository's
+  # runner, two on a public one's, with the JVM's own threads: a probe may wait for 3 s, not 1 s as with four CPUs for
+  # the server, and for 5 s with checked memory, which pools nothing and checks each access.
   attacks:
     needs: build
     runs-on: ubuntu-24.04
@@ -158,13 +162,33 @@ jobs:
       - run: docker build -q -t uring-bench bench
       - run: |
           half=$(( $(nproc) / 2 ))
-          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' PROBE_MILLIS=${{ matrix.probe }} SERVER_CPUS=0-$(( half - 1 )) \
-            CLIENT_CPUS=$half-$(( 2 * half - 1 )) scripts/attack.sh
+          ATTACK=${{ matrix.server }} JVM_OPTS='${{ matrix.checked }}' PROBE_MILLIS=${{ matrix.probe }} \
+            SERVER_CPUS=0-$(( half - 1 )) CLIENT_CPUS=$half-$(( 2 * half - 1 )) scripts/attack.sh
 
+  # Proxies and clients in front of each server (interop.sh).
+  interop:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [uring-native, uring-jvm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: chmod +x uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
+      - run: docker build -q -t uring-bench bench
+      - run: INTEROP=${{ matrix.server }} scripts/interop.sh
+
+  # fuzz.sh ends a target three minutes past its time, so a manual run may ask for up to GitHub's six hours. The corpus
+  # of each target is kept from run to run, and grows.
   fuzz:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -174,6 +198,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: build
+      - uses: actions/cache@v6
+        with:
+          path: build/fuzz/corpus/${{ matrix.target }}
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: corpus-${{ matrix.target }}-
       - run: FUZZ=${{ matrix.target }} FUZZ_TIME=${{ inputs.fuzz_time || (contains(github.event.head_commit.message, '[long fuzz]') && '900') || '120' }} scripts/fuzz.sh
       - if: failure()
         uses: actions/upload-artifact@v7

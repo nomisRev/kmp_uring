@@ -126,8 +126,29 @@ handshake 24 KiB. Kotlin/Native's heap starts small and grows once, by up to som
 makes many coroutines, so a native server's bounds take 192 MiB more. `ATTACK_ROUNDS` runs each attack that many times
 on the same server: the heap grows in the first round only. uring-native answers rapid reset at a tenth of the JVM's
 rate, 6 million requests against 63 million in 10 s. CI runs every attack on each server, and on the JVM's with
-checked memory. There four rings share two CPUs with the JVM's threads, and a probe may wait for 3 s, 5 s with checked
-memory.
+checked memory. There the four rings share half the runner's CPUs, one on a private repository's, with the JVM's
+threads, and a probe may wait for 3 s, 5 s with checked memory.
+
+`LongChecks`, which `LONG=1 scripts/check-uring.sh` runs, keeps connections for long with the JDK's client. One
+connection each over HTTP/2 and HTTP/1.1 with TLS, and over HTTP/1.1 without, takes two bodies of 5 GiB, with a length
+and without, and gives two, every byte checked, so that each count of a stream's or a connection's bytes passes 32
+bits. A million requests on one HTTP/2 connection each add a field to its HPACK table and use the one the request before
+added, so that the table of some 90 entries turns over 11,000 times. Then for 10 s handlers leave the ring for
+`Dispatchers.Default` and come back, from four kept connections and two that make a new one for each request, while the
+certificate is loaded again every 10 ms, and last the server stops amid requests: each is answered or its connection
+ends, and the stop takes 11 ms. Run alone on 16 CPUs, each connection's 20 GiB took 17 s in cleartext, 24 s over TLS
+and 26 s with HTTP/2 over TLS, the million requests 3 s, and some 900,000 requests went to the other dispatcher and
+back beside 900 reloads: 80 s in all, 130 s with checked memory. HTTP/2's checks start a connection at stream 2^31 - 3 and go on to the last.
+
+`scripts/interop.sh` puts real proxies and clients in front of a server. nginx 1.31, Envoy 1.38, HAProxy 3.3 and Caddy
+2.11 each reach it as HTTP/1.1, as h2c (all but nginx, which proxies HTTP/1.1 alone) and over TLS with ALPN, and curl
+and oha speak HTTP/1.1 and h2c to each of them. They check GET and HEAD, kept connections, uploads of 1 MiB with a
+length, without one and after 100 Continue, a 413, a streamed response and its trailers, 4.5 MiB down, 50 requests at
+once, and requests after the server closed an idle connection under the proxy. Go 1.26's net/http and Node 24's http,
+https, http2 and fetch do much the same straight to the server. Last, SIGTERM stops the server amid a slow request on
+each of the 26 paths, and each is answered. Both servers pass all 413 checks. nginx does not pass on the trailers of a
+server it proxies, which the check allows. For it the app stops on SIGTERM or SIGINT, giving the requests in flight 5
+s, and takes the idle timeout from `IDLE_SECONDS`.
 
 The same port serves HTTP/2 over cleartext to clients that start with its preface (prior knowledge, RFC 9113). Each
 stream's handler runs in its own coroutine on the connection's ring, and a writer coroutine sends what they write
@@ -209,9 +230,10 @@ A client remains unimplemented.
 Needs Docker with a Linux kernel that enables io_uring (Docker Desktop's does) and JDK 25 for the build. The commands
 below are for arm64. On x86-64 use `linkReleaseExecutableLinuxX64` for both Native builds: `scripts/servers.sh` runs the
 binaries of the machine's architecture. Docker on an arm64 Mac runs x86-64 through Rosetta, which has no io_uring, so
-`.github/workflows/x86-64.yml` runs the checks, `edge.sh`, `h2spec.sh`, `h1spec.sh`, `hpack-test-case.sh`, a short
-`soak.sh`, `attack.sh` and each fuzz target on GitHub's x86-64 runners: two minutes a target after a push, 15 after one
-whose message says `[long fuzz]`.
+`.github/workflows/x86-64.yml` runs the checks with `LONG=1`, `edge.sh`, `h2spec.sh`, `h1spec.sh`,
+`hpack-test-case.sh`, a short `soak.sh`, `attack.sh`, `interop.sh` and each fuzz target on GitHub's x86-64 runners: two
+minutes a target after a push, 15 after one whose message says `[long fuzz]`, and as long as a manual run asks, with
+each target's corpus kept from run to run.
 
 ```sh
 scripts/fetch-kron.sh
@@ -220,6 +242,8 @@ scripts/fetch-kron.sh
     :wasm-app:compileProductionExecutableKotlinWasmWasiOptimize
 docker build -t uring-bench bench
 scripts/smoke.sh && scripts/edge.sh
+scripts/interop.sh                                     # proxies and clients in front, both uring servers
+LONG=1 scripts/check-uring.sh                          # the checks, with LongChecks
 bench/run.sh                                           # every server, results/<UTC time>/
 SERVERS_TO_RUN="uring-native kronos-native" ROUNDS=1 bench/run.sh
 ```

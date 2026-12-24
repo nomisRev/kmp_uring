@@ -5,6 +5,10 @@ kotlin {
         target.binaries.executable {
             entryPoint = "bench.main"
         }
+        // A signal handler in C, so that no Kotlin runs in it.
+        target.compilations.getByName("main").cinterops.create("signals") {
+            definitionFile.set(project.file("src/nativeInterop/cinterop/signals.def"))
+        }
     }
     jvm { compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_22) }
     jvmToolchain(25)

@@ -1,0 +1,103 @@
+# Each port to the server another way: HTTP/1.1 on 9001, h2c on 9002, and HTTPS on 9003, where ALPN chooses. Clients
+# may speak HTTP/1.1 or h2c. Envoy drops HTTP/1.1 trailers unless told to keep them.
+static_resources:
+  listeners:
+  - name: h1
+    address: {socket_address: {address: 0.0.0.0, port_value: 9001}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: h1
+          codec_type: AUTO
+          http_protocol_options: {enable_trailers: true}
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: h1, timeout: 60s}
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+  - name: h2c
+    address: {socket_address: {address: 0.0.0.0, port_value: 9002}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: h2c
+          codec_type: AUTO
+          http_protocol_options: {enable_trailers: true}
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: h2c, timeout: 60s}
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+  - name: tls
+    address: {socket_address: {address: 0.0.0.0, port_value: 9003}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: tls
+          codec_type: AUTO
+          http_protocol_options: {enable_trailers: true}
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                route: {cluster: tls, timeout: 60s}
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+  clusters:
+  - name: h1
+    type: STRICT_DNS
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http_protocol_options: {enable_trailers: true}}
+    load_assignment:
+      cluster_name: h1
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: uring, port_value: 8080}}}
+  - name: h2c
+    type: STRICT_DNS
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http2_protocol_options: {}}
+    load_assignment:
+      cluster_name: h2c
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: uring, port_value: 8080}}}
+  - name: tls
+    type: STRICT_DNS
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        auto_config: {http_protocol_options: {enable_trailers: true}, http2_protocol_options: {}}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: localhost
+    load_assignment:
+      cluster_name: tls
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: uring, port_value: 8443}}}

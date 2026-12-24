@@ -157,11 +157,11 @@ private fun uri(path: String) = URI("https://localhost:$PORT$path")
 
 private fun get(path: String) = ClientRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(10)).build()
 
-private fun client(trust: SSLContext, version: HttpClient.Version) =
+internal fun client(trust: SSLContext, version: HttpClient.Version) =
     HttpClient.newBuilder().version(version).sslContext(trust).connectTimeout(Duration.ofSeconds(5)).build()
 
 // An ECDSA P-256 certificate for localhost from keytool, as PEM files in [dir], and a context that trusts it.
-private fun certificate(dir: File): SSLContext {
+internal fun certificate(dir: File): SSLContext {
     val store = File(dir, "server.p12")
     val keytool = ProcessBuilder(
         "${System.getProperty("java.home")}/bin/keytool", "-genkeypair", "-alias", "server", "-keyalg", "EC",

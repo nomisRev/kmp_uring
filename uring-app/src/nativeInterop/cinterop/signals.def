@@ -1,0 +1,29 @@
+package = bench.signals
+---
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+
+// Where the handler writes: one copy, in this translation unit.
+static inline int *b_terminate_fd(void) {
+    static int fd = -1;
+    return &fd;
+}
+
+// Runs on whichever thread the kernel picks, Kotlin's own included: write(2) alone, which is async-signal-safe.
+static inline void b_on_terminate(int signal) {
+    (void) signal;
+    char byte = 1;
+    if (write(*b_terminate_fd(), &byte, 1) < 0) return;
+}
+
+// From now on SIGTERM and SIGINT write a byte to [fd]. 0, or -1 with errno.
+static inline int b_watch_termination(int fd) {
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = b_on_terminate;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    *b_terminate_fd() = fd;
+    return sigaction(SIGTERM, &action, 0) | sigaction(SIGINT, &action, 0);
+}

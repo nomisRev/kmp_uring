@@ -1,0 +1,26 @@
+# Each port to the server another way: HTTP/1.1, h2c, and HTTPS with ALPN. Clients may speak HTTP/1.1 or h2c.
+{
+	auto_https off
+	admin off
+	servers {
+		protocols h1 h2c
+	}
+}
+
+:9001 {
+	reverse_proxy uring:8080
+}
+
+:9002 {
+	reverse_proxy h2c://uring:8080
+}
+
+:9003 {
+	reverse_proxy https://uring:8443 {
+		transport http {
+			tls_insecure_skip_verify
+			tls_server_name localhost
+			versions 2 1.1
+		}
+	}
+}
