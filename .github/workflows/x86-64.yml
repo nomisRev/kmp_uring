@@ -1,0 +1,150 @@
+# The checks on x86-64, which an arm64 Mac cannot run: Rosetta has no io_uring. The suites run as scripts/check-uring.sh
+# runs them, each with a JDK on a runner of its own, then edge.sh, h2spec.sh and h1spec.sh against the Native and JVM
+# servers, hpack-test-case.sh, and each fuzz target of fuzz.sh on a runner of its own: for two minutes after a push, 15
+# after one whose message says [long fuzz], for as long as a manual run asks.
+name: x86-64
+on:
+  push:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: Seconds of fuzzing for each target
+        default: '600'
+concurrency:
+  group: x86-64-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v6
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('gradle.properties', 'build.gradle.kts') }}
+      - run: scripts/fetch-kron.sh
+      - run: >
+          ./gradlew -PkotlinVersion=2.5.0 :uring:linuxChecksJar :uring-http:linuxChecksJar :uring-http:fuzzHooksJar
+          :uring-app:jvmFatJar
+          :uring-app:linkReleaseExecutableLinuxX64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build
+          retention-days: 3
+          path: |
+            uring/build/libs/uring-linux-checks.jar
+            uring-http/build/libs/uring-http-linux-checks.jar
+            uring-http/build/libs/uring-http-fuzz-hooks.jar
+            uring-app/build/libs/uring-app-all.jar
+            uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
+
+  checks:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        jdk: [22, 25]
+        # Checked memory: each access to native memory must lie in memory the code has (MemoryCheck).
+        memory: [plain, checked]
+        suite:
+          - uring:uring.LinuxChecksKt
+          - uring:uring.TlsChecksKt
+          - uring-http:uring.http.HttpChecksKt
+          - uring-http:uring.http.Http2ChecksKt
+          - uring-http:uring.http.HttpsChecksKt
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: uname -a; nproc; cat /proc/sys/kernel/io_uring_disabled
+      # Few file descriptors, so that LinuxChecks can run out of them.
+      - run: |
+          suite='${{ matrix.suite }}'
+          module=${suite%%:*}
+          checked=; [ '${{ matrix.memory }}' = checked ] && checked=-During.checkMemory=true
+          start=$(date +%s)
+          docker run --rm --network none --ulimit nofile=400:400 --security-opt seccomp=unconfined \
+            -v "$PWD/$module/build/libs:/checks:ro" -v "$PWD/uring-app/build/libs:/app:ro" \
+            eclipse-temurin:${{ matrix.jdk }}-jre timeout 120 java $checked --enable-native-access=ALL-UNNAMED \
+            -cp "/checks/$module-linux-checks.jar:/app/uring-app-all.jar" "${suite#*:}"
+          echo "took $(( $(date +%s) - start )) s"
+
+  # Checked memory catches each misuse that the probe makes: it halts with 66 and says what it found.
+  memory-probe:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: |
+          status=0
+          for misuse in use-after-free past-the-end wrong-free chunk-after-release past-the-chunk write-during-send; do
+            code=0
+            out=$(docker run --rm --network none --security-opt seccomp=unconfined \
+              -v "$PWD/uring/build/libs:/checks:ro" -v "$PWD/uring-app/build/libs:/app:ro" \
+              eclipse-temurin:25-jre timeout 60 java -During.checkMemory=true --enable-native-access=ALL-UNNAMED \
+              -cp "/checks/uring-linux-checks.jar:/app/uring-app-all.jar" uring.MemoryCheckProbeKt "$misuse" 2>&1) || code=$?
+            if [ "$code" = 66 ] && grep -q "^uring memory check: " <<< "$out"; then
+              echo "caught $misuse: $(grep -m1 "^uring memory check: " <<< "$out" | cut -c21-)"
+            else
+              echo "missed $misuse (exit $code):"; echo "$out"; status=1
+            fi
+          done
+          exit $status
+
+  edge:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: chmod +x uring-app/build/bin/linuxX64/releaseExecutable/uring-app.kexe
+      - run: docker build -q -t uring-bench bench
+      - run: scripts/edge.sh
+      # h2spec.sh fails unless the one test that the cleartext port fails by design (README) is the only one. Its
+      # output is long: the summaries are shown, and what failed when the step does.
+      - run: |
+          status=0
+          scripts/h2spec.sh > h2spec.txt || status=$?
+          grep -E '^\[|tests, ' h2spec.txt
+          [ "$status" = 0 ] || awk '/^Failures:/,/^Finished/' h2spec.txt
+          exit "$status"
+      - run: scripts/h1spec.sh
+      - run: scripts/hpack-test-case.sh
+
+  fuzz:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [HeadFuzz, LineFuzz, HpackFuzz, Http1Fuzz, Http2Fuzz]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: FUZZ=${{ matrix.target }} FUZZ_TIME=${{ inputs.fuzz_time || (contains(github.event.head_commit.message, '[long fuzz]') && '900') || '120' }} scripts/fuzz.sh
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}
+          retention-days: 7
+          path: |
+            build/fuzz/findings
+            build/fuzz/${{ matrix.target }}.log

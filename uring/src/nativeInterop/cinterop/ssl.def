@@ -1,0 +1,36 @@
+package = uring.ssl
+linkerOpts.linux = -ldl
+---
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stddef.h>
+
+// libssl is loaded at run time, so that the build needs neither its headers nor its library. Its functions are called
+// through the pointers dlsym returns, by the shape of their C signature: p a pointer, i an int, u a 64-bit unsigned
+// value, v nothing. Pointers travel as addresses.
+
+static inline long u_dlopen(const char *name) { return (long) dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+static inline long u_dlsym(long handle, const char *name) { return (long) dlsym((void *) handle, name); }
+static inline const char *u_dlerror(void) { return dlerror(); }
+
+static inline long u_p(long f) { return (long) ((void *(*)(void)) f)(); }
+static inline long u_p_p(long f, long a) { return (long) ((void *(*)(void *)) f)((void *) a); }
+static inline int u_i_p(long f, long a) { return ((int (*)(void *)) f)((void *) a); }
+static inline int u_i_pi(long f, long a, int b) { return ((int (*)(void *, int)) f)((void *) a, b); }
+static inline int u_i_pp(long f, long a, long b) { return ((int (*)(void *, void *)) f)((void *) a, (void *) b); }
+static inline int u_i_ppi(long f, long a, long b, int c) {
+    return ((int (*)(void *, void *, int)) f)((void *) a, (void *) b, c);
+}
+static inline long u_l_pilp(long f, long a, int b, long c, long d) {
+    return ((long (*)(void *, int, long, void *)) f)((void *) a, b, c, (void *) d);
+}
+static inline uint64_t u_u_pu(long f, long a, uint64_t b) { return ((uint64_t (*)(void *, uint64_t)) f)((void *) a, b); }
+static inline uint64_t u_u(long f) { return (uint64_t) ((unsigned long (*)(void)) f)(); }
+static inline void u_v(long f) { ((void (*)(void)) f)(); }
+static inline void u_v_p(long f, long a) { ((void (*)(void *)) f)((void *) a); }
+static inline void u_v_ppp(long f, long a, long b, long c) {
+    ((void (*)(void *, void *, void *)) f)((void *) a, (void *) b, (void *) c);
+}
+static inline void u_v_upz(long f, uint64_t a, long b, long c) {
+    ((void (*)(unsigned long, char *, size_t)) f)((unsigned long) a, (char *) b, (size_t) c);
+}

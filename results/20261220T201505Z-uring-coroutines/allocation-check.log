@@ -1,0 +1,38 @@
+gc-final depth 1
+RESULT {"requests":33767,"duration_us":1099840,"rps":30701.7,"p50_us":32,"p90_us":34,"p99_us":41,"p999_us":58,"max_us":219,"errors":0,"non2xx":0}
+uring: 1 proactors on :8080
+GC 1 4063232 4063232 102
+GC 2 4194304 3670016 73
+GC 3 3670016 3670016 73
+GC 4 3670016 3670016 73
+GC 5 3670016 3670016 73
+GC 6 3670016 3670016 73
+GC 7 3670016 3670016 73
+GC 8 3670016 3670016 73
+gc-final depth 16
+RESULT {"requests":453808,"duration_us":1099477,"rps":412749.0,"p50_us":30,"p90_us":0,"p99_us":0,"p999_us":0,"max_us":894,"errors":0,"non2xx":0}
+uring: 1 proactors on :8080
+GC 1 4063232 4063232 102
+GC 2 4194304 3670016 73
+GC 3 3670016 3670016 73
+GC 4 3670016 3670016 73
+GC 5 3670016 3670016 73
+GC 6 3670016 3670016 73
+GC 7 3670016 3670016 73
+GC 8 3670016 3670016 73
+GC 9 3670016 3670016 73
+GC 10 3670016 3670016 73
+HTTP pipelined drain passed
+uring: 1 proactors on :8080
+depth 1 warm-up 55.54 B/request
+depth 1 round 1 0.00 B/request
+depth 1 round 2 0.00 B/request
+depth 1 round 3 0.00 B/request
+depth 16 warm-up 0.00 B/request
+depth 16 round 1 0.00 B/request
+depth 16 round 2 0.00 B/request
+depth 16 round 3 0.00 B/request
+reconnect warm-up 1704.44 B/request
+reconnect round 1 1725.09 B/request
+reconnect round 2 1748.07 B/request
+reconnect round 3 1719.37 B/request
