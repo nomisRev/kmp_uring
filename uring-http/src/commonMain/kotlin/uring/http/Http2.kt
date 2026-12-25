@@ -31,13 +31,12 @@ import uring.putByte
 
 private val PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".encodeToByteArray()
 
-@PublishedApi internal val PREFACE_LENGTH = PREFACE.size
+internal val PREFACE_LENGTH = PREFACE.size
 
 /**
  * How many of the [length] bytes at [address] go on with the preface after the [matched] bytes of it that came before
  * them: as many as it has left, or all of them. -1 when they differ, and this is not HTTP/2.
  */
-@PublishedApi
 internal fun prefaceMatched(address: Long, length: Int, matched: Int): Int {
     val n = minOf(length, PREFACE.size - matched)
     for (i in 0 until n) if (getByte(address + i) != PREFACE[matched + i]) return -1
@@ -45,7 +44,6 @@ internal fun prefaceMatched(address: Long, length: Int, matched: Int): Int {
 }
 
 /** Copies the first [length] bytes of the preface to [address]: those an HTTP/1.1 request turned out to start with. */
-@PublishedApi
 internal fun copyPreface(address: Long, length: Int) = copyToNative(PREFACE, 0, address, length)
 
 /** Serves HTTP/2 on this connection until it ends. Its first [preface] bytes, the start of the preface, are read. */

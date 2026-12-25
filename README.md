@@ -272,7 +272,11 @@ each server by default, two CPUs for the server and two for wrk and oha, when as
 not compare, but their ratios do: in [the first run](results/20261225T142216Z-gh-baseline/summary.md) the Native
 runners agreed within a point. That run compared 8df8048, before TLS, HTTP/2, deadlines, bodies and the hardening
 (`bench-baseline` is a branch with its tree), with the build of dea5068. Plaintext and json lost 3% on both servers; the CPU time a request rose 8-13% on Native and
-40-53% on the JVM, and pipelined requests lost 33% on Native and 59% on the JVM.
+40-53% on the JVM, and pipelined requests lost 33% on Native and 59% on the JVM. [A run over every commit
+between](results/20261225T151626Z-gh-bisect/summary.md) put the cost on two. b827873 (HTTP/2, bodies, streamed
+responses) cost both servers: 31% of pipelined requests on Native, 15% on the JVM, and some 10% more CPU time for each
+plaintext request. 478067f cost only the JVM: its routes grew the app's `serve`, with `serveHttp` inlined into it, to
+10,472 bytes of bytecode, past the 8,000 HotSpot compiles at all, so the request loop ran interpreted.
 
 ```sh
 mkdir -p /tmp/a && cp uring-app/build/libs/uring-app-all.jar uring-app/build/bin/linuxArm64/releaseExecutable/uring-app.kexe /tmp/a

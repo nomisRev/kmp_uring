@@ -6,10 +6,10 @@ import uring.getByte
 // An HTTP/1.1 request head (RFC 9112, 2-5), parsed in native memory where it lies. The request keeps offsets from
 // the head's address, so a head in a provided buffer is never copied.
 
-@PublishedApi internal const val HEAD_INCOMPLETE = 0
+internal const val HEAD_INCOMPLETE = 0
 internal const val BAD_REQUEST = -400
-@PublishedApi internal const val HEADERS_TOO_LARGE = -431
-@PublishedApi internal const val NOT_IMPLEMENTED = -501
+internal const val HEADERS_TOO_LARGE = -431
+internal const val NOT_IMPLEMENTED = -501
 
 private const val CR: Byte = 13
 private const val LF: Byte = 10
@@ -70,7 +70,7 @@ internal abstract class BodySource {
     abstract suspend fun next(request: HttpRequest): Boolean
 }
 
-class HttpRequest @PublishedApi internal constructor() {
+class HttpRequest internal constructor() {
     /** Where the head lies; every offset below is from here. */
     var base: Long = 0
         internal set
@@ -106,7 +106,7 @@ class HttpRequest @PublishedApi internal constructor() {
     /** The client waits for 100 (Continue) before it sends the body (RFC 9110, 10.1.1). */
     internal var expectContinue = false
 
-    @PublishedApi internal var body: BodySource? = null
+    internal var body: BodySource? = null
 
     /** Where the part of the body that [receiveBody] gave lies. It can be read until the next call or the response. */
     var bodyAddress = 0L
@@ -237,7 +237,6 @@ class HttpRequest @PublishedApi internal constructor() {
  * Parses the head at `[address, address + length)` into [request]: its length with the final CRLF, [HEAD_INCOMPLETE]
  * when it has not all arrived, or [BAD_REQUEST] / [HEADERS_TOO_LARGE]. The empty lines before it are part of it.
  */
-@PublishedApi
 internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     request.base = address
     val end = address + length

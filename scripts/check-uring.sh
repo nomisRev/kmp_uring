@@ -3,12 +3,14 @@
 # its own container, and their output follows when all have ended. The JRE images bring the OpenSSL that TLS loads:
 # 3.0 with 22, 3.5 with 25. On 25 every suite runs a second time with checked memory (-During.checkMemory=true, see
 # MemoryCheck): each access to native memory, and each range handed to the kernel or OpenSSL, must lie in memory the
-# code has. Last, a probe makes each misuse that checked memory must catch. With LONG=1 LongChecks runs too, on each
-# JDK and with checked memory: minutes, not seconds.
+# code has. Last, a probe makes each misuse that checked memory must catch. Before them, scripts/method-sizes.sh checks
+# that HotSpot compiles the app's request loop. With LONG=1 LongChecks runs too, on each JDK and with checked memory:
+# minutes, not seconds.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ./gradlew -PkotlinVersion=2.5.0 :uring:linuxChecksJar :uring-http:linuxChecksJar :uring-app:jvmFatJar
 jar --validate --file uring/build/libs/uring-jvm.jar
+scripts/method-sizes.sh
 logs=$(mktemp -d)
 pids=()
 

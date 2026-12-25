@@ -1,0 +1,216 @@
+round 1: bench-baseline
+  bench-baseline plaintext  381938 req/s, 15.22 s of server CPU in 10.05 s
+  bench-baseline json       379093 req/s, 15.56 s of server CPU in 10.04 s
+  bench-baseline pipeline16 3890455 req/s, 14.70 s of server CPU in 10.04 s
+  bench-baseline fixed-json 739 us p99, 3.02 s of server CPU in 10.17 s
+  bench-baseline round 1:     624 uring.UringException: recv failed: errno 104
+round 1: bench-798960c
+  bench-798960c plaintext  382554 req/s, 15.15 s of server CPU in 10.05 s
+  bench-798960c json       378392 req/s, 15.51 s of server CPU in 10.04 s
+  bench-798960c pipeline16 3921895 req/s, 14.77 s of server CPU in 10.04 s
+  bench-798960c fixed-json 712 us p99, 2.96 s of server CPU in 10.16 s
+  bench-798960c round 1:     729 uring.UringException: recv failed: errno 104
+round 1: bench-de4c63c
+  bench-de4c63c plaintext  384174 req/s, 15.38 s of server CPU in 10.05 s
+  bench-de4c63c json       387589 req/s, 15.24 s of server CPU in 10.04 s
+  bench-de4c63c pipeline16 3908552 req/s, 14.74 s of server CPU in 10.05 s
+  bench-de4c63c fixed-json 638 us p99, 2.94 s of server CPU in 10.17 s
+round 1: bench-6215bb9
+  bench-6215bb9 plaintext  392431 req/s, 15.16 s of server CPU in 10.04 s
+  bench-6215bb9 json       389852 req/s, 15.19 s of server CPU in 10.04 s
+  bench-6215bb9 pipeline16 3923996 req/s, 14.75 s of server CPU in 10.04 s
+  bench-6215bb9 fixed-json 561 us p99, 2.94 s of server CPU in 10.16 s
+round 1: bench-6bd8934
+  bench-6bd8934 plaintext  387039 req/s, 15.35 s of server CPU in 10.04 s
+  bench-6bd8934 json       387501 req/s, 15.27 s of server CPU in 10.05 s
+  bench-6bd8934 pipeline16 3943215 req/s, 14.71 s of server CPU in 10.03 s
+  bench-6bd8934 fixed-json 709 us p99, 2.97 s of server CPU in 10.16 s
+round 1: bench-ecdb01e
+  bench-ecdb01e plaintext  382256 req/s, 15.37 s of server CPU in 10.04 s
+  bench-ecdb01e json       382223 req/s, 15.41 s of server CPU in 10.04 s
+  bench-ecdb01e pipeline16 3922435 req/s, 14.68 s of server CPU in 10.04 s
+  bench-ecdb01e fixed-json 609 us p99, 2.99 s of server CPU in 10.16 s
+round 1: bench-08c4509
+  bench-08c4509 plaintext  383627 req/s, 15.31 s of server CPU in 10.04 s
+  bench-08c4509 json       378774 req/s, 15.44 s of server CPU in 10.05 s
+  bench-08c4509 pipeline16 3934910 req/s, 14.67 s of server CPU in 10.04 s
+  bench-08c4509 fixed-json 584 us p99, 2.94 s of server CPU in 10.16 s
+round 1: bench-7a99009
+  bench-7a99009 plaintext  384080 req/s, 15.35 s of server CPU in 10.04 s
+  bench-7a99009 json       380979 req/s, 15.39 s of server CPU in 10.04 s
+  bench-7a99009 pipeline16 3936731 req/s, 14.79 s of server CPU in 10.05 s
+  bench-7a99009 fixed-json 683 us p99, 2.93 s of server CPU in 10.15 s
+round 1: bench-cb4f148
+  bench-cb4f148 plaintext  386489 req/s, 15.51 s of server CPU in 10.04 s
+  bench-cb4f148 json       382056 req/s, 15.53 s of server CPU in 10.03 s
+  bench-cb4f148 pipeline16 4024518 req/s, 14.62 s of server CPU in 10.05 s
+  bench-cb4f148 fixed-json 685 us p99, 2.94 s of server CPU in 10.15 s
+round 1: bench-b827873
+  bench-b827873 plaintext  377772 req/s, 16.11 s of server CPU in 10.04 s
+  bench-b827873 json       381494 req/s, 16.42 s of server CPU in 10.04 s
+  bench-b827873 pipeline16 3316532 req/s, 19.92 s of server CPU in 10.04 s
+  bench-b827873 fixed-json 732 us p99, 3.26 s of server CPU in 10.16 s
+round 1: bench-63b1a4f
+  bench-63b1a4f plaintext  382355 req/s, 16.14 s of server CPU in 10.04 s
+  bench-63b1a4f json       376686 req/s, 16.56 s of server CPU in 10.04 s
+  bench-63b1a4f pipeline16 3242119 req/s, 19.91 s of server CPU in 10.05 s
+  bench-63b1a4f fixed-json 799 us p99, 3.22 s of server CPU in 10.16 s
+round 1: bench-4b3ddca
+  bench-4b3ddca plaintext  378392 req/s, 16.30 s of server CPU in 10.03 s
+  bench-4b3ddca json       374077 req/s, 16.50 s of server CPU in 10.03 s
+  bench-4b3ddca pipeline16 3272521 req/s, 19.93 s of server CPU in 10.04 s
+  bench-4b3ddca fixed-json 658 us p99, 3.25 s of server CPU in 10.16 s
+round 1: bench-2faecdb
+  bench-2faecdb plaintext  376816 req/s, 16.29 s of server CPU in 10.04 s
+  bench-2faecdb json       380560 req/s, 16.48 s of server CPU in 10.04 s
+  bench-2faecdb pipeline16 3229005 req/s, 19.91 s of server CPU in 10.05 s
+  bench-2faecdb fixed-json 817 us p99, 3.34 s of server CPU in 10.16 s
+round 1: head
+  head       plaintext  355503 req/s, 19.94 s of server CPU in 10.04 s
+  head       json       312848 req/s, 19.96 s of server CPU in 10.04 s
+  head       pipeline16 1232045 req/s, 20.04 s of server CPU in 10.04 s
+  head       fixed-json 917 us p99, 4.48 s of server CPU in 10.16 s
+round 2: bench-798960c
+  bench-798960c plaintext  375210 req/s, 15.45 s of server CPU in 10.04 s
+  bench-798960c json       378551 req/s, 15.38 s of server CPU in 10.03 s
+  bench-798960c pipeline16 3918716 req/s, 14.63 s of server CPU in 10.04 s
+  bench-798960c fixed-json 12753 us p99, 3.20 s of server CPU in 10.16 s
+  bench-798960c round 2:     651 uring.UringException: recv failed: errno 104
+round 2: bench-de4c63c
+  bench-de4c63c plaintext  381669 req/s, 15.33 s of server CPU in 10.04 s
+  bench-de4c63c json       385405 req/s, 15.32 s of server CPU in 10.04 s
+  bench-de4c63c pipeline16 3888865 req/s, 14.86 s of server CPU in 10.04 s
+  bench-de4c63c fixed-json 24667 us p99, 3.21 s of server CPU in 10.17 s
+round 2: bench-6215bb9
+  bench-6215bb9 plaintext  387252 req/s, 15.26 s of server CPU in 10.04 s
+  bench-6215bb9 json       380822 req/s, 15.22 s of server CPU in 10.04 s
+  bench-6215bb9 pipeline16 3873072 req/s, 14.68 s of server CPU in 10.04 s
+  bench-6215bb9 fixed-json 747 us p99, 2.99 s of server CPU in 10.17 s
+round 2: bench-6bd8934
+  bench-6bd8934 plaintext  375492 req/s, 15.47 s of server CPU in 10.04 s
+  bench-6bd8934 json       377384 req/s, 15.41 s of server CPU in 10.04 s
+  bench-6bd8934 pipeline16 3843035 req/s, 14.76 s of server CPU in 10.04 s
+  bench-6bd8934 fixed-json 10136 us p99, 3.10 s of server CPU in 10.16 s
+round 2: bench-ecdb01e
+  bench-ecdb01e plaintext  385860 req/s, 15.24 s of server CPU in 10.04 s
+  bench-ecdb01e json       384461 req/s, 15.31 s of server CPU in 10.04 s
+  bench-ecdb01e pipeline16 3899036 req/s, 14.58 s of server CPU in 10.04 s
+  bench-ecdb01e fixed-json 782 us p99, 2.97 s of server CPU in 10.16 s
+round 2: bench-08c4509
+  bench-08c4509 plaintext  386523 req/s, 15.20 s of server CPU in 10.04 s
+  bench-08c4509 json       382260 req/s, 15.32 s of server CPU in 10.04 s
+  bench-08c4509 pipeline16 3863738 req/s, 14.79 s of server CPU in 10.04 s
+  bench-08c4509 fixed-json 18070 us p99, 3.38 s of server CPU in 10.16 s
+round 2: bench-7a99009
+  bench-7a99009 plaintext  385925 req/s, 15.42 s of server CPU in 10.04 s
+  bench-7a99009 json       388148 req/s, 15.40 s of server CPU in 10.03 s
+  bench-7a99009 pipeline16 3934622 req/s, 14.75 s of server CPU in 10.04 s
+  bench-7a99009 fixed-json 666 us p99, 2.94 s of server CPU in 10.16 s
+round 2: bench-cb4f148
+  bench-cb4f148 plaintext  392620 req/s, 15.32 s of server CPU in 10.05 s
+  bench-cb4f148 json       391712 req/s, 15.39 s of server CPU in 10.04 s
+  bench-cb4f148 pipeline16 3995227 req/s, 14.71 s of server CPU in 10.04 s
+  bench-cb4f148 fixed-json 716 us p99, 3.01 s of server CPU in 10.16 s
+round 2: bench-b827873
+  bench-b827873 plaintext  380000 req/s, 16.19 s of server CPU in 10.04 s
+  bench-b827873 json       374395 req/s, 16.44 s of server CPU in 10.04 s
+  bench-b827873 pipeline16 3370128 req/s, 19.93 s of server CPU in 10.04 s
+  bench-b827873 fixed-json 757 us p99, 3.28 s of server CPU in 10.16 s
+round 2: bench-63b1a4f
+  bench-63b1a4f plaintext  368611 req/s, 16.50 s of server CPU in 10.04 s
+  bench-63b1a4f json       370035 req/s, 16.58 s of server CPU in 10.05 s
+  bench-63b1a4f pipeline16 3223713 req/s, 19.95 s of server CPU in 10.04 s
+  bench-63b1a4f fixed-json 712 us p99, 3.28 s of server CPU in 10.17 s
+round 2: bench-4b3ddca
+  bench-4b3ddca plaintext  374458 req/s, 16.20 s of server CPU in 10.04 s
+  bench-4b3ddca json       371902 req/s, 16.57 s of server CPU in 10.03 s
+  bench-4b3ddca pipeline16 3171098 req/s, 19.92 s of server CPU in 10.04 s
+  bench-4b3ddca fixed-json 905 us p99, 3.35 s of server CPU in 10.17 s
+round 2: bench-2faecdb
+  bench-2faecdb plaintext  374957 req/s, 16.23 s of server CPU in 10.04 s
+  bench-2faecdb json       374641 req/s, 16.43 s of server CPU in 10.03 s
+  bench-2faecdb pipeline16 3197380 req/s, 19.92 s of server CPU in 10.05 s
+  bench-2faecdb fixed-json 853 us p99, 3.37 s of server CPU in 10.17 s
+round 2: head
+  head       plaintext  348969 req/s, 19.94 s of server CPU in 10.04 s
+  head       json       318309 req/s, 19.95 s of server CPU in 10.04 s
+  head       pipeline16 1210614 req/s, 20.03 s of server CPU in 10.04 s
+  head       fixed-json 938 us p99, 4.54 s of server CPU in 10.17 s
+round 2: bench-baseline
+  bench-baseline plaintext  382430 req/s, 15.34 s of server CPU in 10.05 s
+  bench-baseline json       385955 req/s, 15.41 s of server CPU in 10.04 s
+  bench-baseline pipeline16 3823610 req/s, 14.70 s of server CPU in 10.04 s
+  bench-baseline fixed-json 777 us p99, 3.09 s of server CPU in 10.17 s
+  bench-baseline round 2:     678 uring.UringException: recv failed: errno 104
+round 3: bench-de4c63c
+  bench-de4c63c plaintext  379147 req/s, 15.24 s of server CPU in 10.04 s
+  bench-de4c63c json       382499 req/s, 15.34 s of server CPU in 10.04 s
+  bench-de4c63c pipeline16 3808115 req/s, 14.71 s of server CPU in 10.05 s
+  bench-de4c63c fixed-json 7417 us p99, 3.18 s of server CPU in 10.18 s
+round 3: bench-6215bb9
+  bench-6215bb9 plaintext  381354 req/s, 15.38 s of server CPU in 10.03 s
+  bench-6215bb9 json       385943 req/s, 15.31 s of server CPU in 10.03 s
+  bench-6215bb9 pipeline16 3868237 req/s, 14.81 s of server CPU in 10.04 s
+  bench-6215bb9 fixed-json 6408 us p99, 3.10 s of server CPU in 10.16 s
+round 3: bench-6bd8934
+  bench-6bd8934 plaintext  381524 req/s, 15.44 s of server CPU in 10.04 s
+  bench-6bd8934 json       378005 req/s, 15.39 s of server CPU in 10.04 s
+  bench-6bd8934 pipeline16 3902461 req/s, 14.81 s of server CPU in 10.05 s
+  bench-6bd8934 fixed-json 751 us p99, 2.99 s of server CPU in 10.16 s
+round 3: bench-ecdb01e
+  bench-ecdb01e plaintext  383421 req/s, 15.34 s of server CPU in 10.05 s
+  bench-ecdb01e json       386711 req/s, 15.23 s of server CPU in 10.04 s
+  bench-ecdb01e pipeline16 3838864 req/s, 14.93 s of server CPU in 10.04 s
+  bench-ecdb01e fixed-json 704 us p99, 3.01 s of server CPU in 10.16 s
+round 3: bench-08c4509
+  bench-08c4509 plaintext  385666 req/s, 15.14 s of server CPU in 10.04 s
+  bench-08c4509 json       381191 req/s, 15.37 s of server CPU in 10.04 s
+  bench-08c4509 pipeline16 3947437 req/s, 14.64 s of server CPU in 10.04 s
+  bench-08c4509 fixed-json 677 us p99, 2.95 s of server CPU in 10.16 s
+round 3: bench-7a99009
+  bench-7a99009 plaintext  386525 req/s, 15.23 s of server CPU in 10.04 s
+  bench-7a99009 json       380872 req/s, 15.36 s of server CPU in 10.04 s
+  bench-7a99009 pipeline16 3916495 req/s, 14.66 s of server CPU in 10.04 s
+  bench-7a99009 fixed-json 624 us p99, 2.96 s of server CPU in 10.17 s
+round 3: bench-cb4f148
+  bench-cb4f148 plaintext  381927 req/s, 15.37 s of server CPU in 10.04 s
+  bench-cb4f148 json       385701 req/s, 15.45 s of server CPU in 10.04 s
+  bench-cb4f148 pipeline16 3870217 req/s, 14.83 s of server CPU in 10.03 s
+  bench-cb4f148 fixed-json 11832 us p99, 3.33 s of server CPU in 10.18 s
+round 3: bench-b827873
+  bench-b827873 plaintext  376043 req/s, 16.20 s of server CPU in 10.04 s
+  bench-b827873 json       368905 req/s, 16.51 s of server CPU in 10.04 s
+  bench-b827873 pipeline16 3237496 req/s, 19.95 s of server CPU in 10.04 s
+  bench-b827873 fixed-json 44346 us p99, 3.51 s of server CPU in 10.17 s
+round 3: bench-63b1a4f
+  bench-63b1a4f plaintext  375540 req/s, 16.20 s of server CPU in 10.04 s
+  bench-63b1a4f json       368555 req/s, 16.63 s of server CPU in 10.04 s
+  bench-63b1a4f pipeline16 3214761 req/s, 19.91 s of server CPU in 10.04 s
+  bench-63b1a4f fixed-json 808 us p99, 3.29 s of server CPU in 10.17 s
+round 3: bench-4b3ddca
+  bench-4b3ddca plaintext  386323 req/s, 16.11 s of server CPU in 10.04 s
+  bench-4b3ddca json       375954 req/s, 16.51 s of server CPU in 10.04 s
+  bench-4b3ddca pipeline16 3204325 req/s, 19.95 s of server CPU in 10.04 s
+  bench-4b3ddca fixed-json 779 us p99, 3.26 s of server CPU in 10.16 s
+round 3: bench-2faecdb
+  bench-2faecdb plaintext  370907 req/s, 16.41 s of server CPU in 10.04 s
+  bench-2faecdb json       376879 req/s, 16.55 s of server CPU in 10.05 s
+  bench-2faecdb pipeline16 3200476 req/s, 19.92 s of server CPU in 10.04 s
+  bench-2faecdb fixed-json 778 us p99, 3.29 s of server CPU in 10.16 s
+round 3: head
+  head       plaintext  352860 req/s, 19.94 s of server CPU in 10.04 s
+  head       json       313848 req/s, 19.95 s of server CPU in 10.04 s
+  head       pipeline16 1259864 req/s, 20.02 s of server CPU in 10.04 s
+  head       fixed-json 881 us p99, 4.53 s of server CPU in 10.16 s
+round 3: bench-baseline
+  bench-baseline plaintext  386407 req/s, 15.37 s of server CPU in 10.05 s
+  bench-baseline json       387151 req/s, 15.44 s of server CPU in 10.04 s
+  bench-baseline pipeline16 3982945 req/s, 14.84 s of server CPU in 10.04 s
+  bench-baseline fixed-json 693 us p99, 2.94 s of server CPU in 10.16 s
+  bench-baseline round 3:     638 uring.UringException: recv failed: errno 104
+round 3: bench-798960c
+  bench-798960c plaintext  384913 req/s, 15.37 s of server CPU in 10.04 s
+  bench-798960c json       379807 req/s, 15.44 s of server CPU in 10.04 s
+  bench-798960c pipeline16 3949750 req/s, 14.87 s of server CPU in 10.04 s
+  bench-798960c fixed-json 11607 us p99, 3.11 s of server CPU in 10.15 s
+  bench-798960c round 3:     605 uring.UringException: recv failed: errno 104
