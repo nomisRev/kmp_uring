@@ -1,9 +1,13 @@
 # Compares two builds of uring-app on x86-64, JVM and Native, with bench/ab.sh: each on several runners at once, and on
 # each runner the two builds in turn, so a change is a ratio measured on one machine. Runners differ from each other
 # and from run to run, so their absolute rates do not compare; how far the runners' ratios agree says how far to trust
-# a change. Manual runs only. The summary is the run's, and the results are its ab artifact.
+# a change. It runs when asked, or after a push whose message says [bench], with the inputs' defaults. The summary is
+# the run's, and the results are its ab artifact.
 name: bench
 on:
+  # GitHub starts a manual run only of a workflow on the default branch or one it knows from a push.
+  push:
+    paths-ignore: ['**.md']
   workflow_dispatch:
     inputs:
       before:
@@ -26,6 +30,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[bench]')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -34,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.build == 'before' && inputs.before || inputs.after || github.sha }}
+          ref: ${{ matrix.build == 'before' && (inputs.before || 'bench-baseline') || inputs.after || github.sha }}
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -64,7 +69,7 @@ jobs:
       fail-fast: false
       matrix:
         server: [jvm, native]
-        machine: ${{ fromJSON(inputs.machines) }}
+        machine: ${{ fromJSON(inputs.machines || '[1, 2, 3]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -81,7 +86,7 @@ jobs:
       - run: |
           half=$(( $(nproc) / 2 ))
           SERVER_CPUS=0-$(( half - 1 )) CLIENT_CPUS=$half-$(( 2 * half - 1 )) THREADS=$half WRK_THREADS=$half \
-            ROUNDS=${{ inputs.rounds }} DURATION=${{ inputs.duration }} OUT=ab/${{ matrix.server }}-${{ matrix.machine }} \
+            ROUNDS=${{ inputs.rounds || 5 }} DURATION=${{ inputs.duration || 10 }} OUT=ab/${{ matrix.server }}-${{ matrix.machine }} \
             bench/ab.sh ${{ matrix.server }} before=builds/before after=builds/after
       - uses: actions/upload-artifact@v7
         with:
@@ -91,7 +96,7 @@ jobs:
 
   summary:
     needs: bench
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.bench.result != 'skipped' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
