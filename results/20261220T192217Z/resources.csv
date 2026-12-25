@@ -1,0 +1,5 @@
+server,startup_ms,idle_rss_kb,peak_rss_kb,cpu_s,requests
+kronos-native,71,14440,152964,531.5,484621963
+kronos-jvm,176,85708,377488,565.6,660449443
+netty-epoll,242,83860,278672,566.8,136211097
+netty-io_uring,296,84464,285000,510.5,137719054
