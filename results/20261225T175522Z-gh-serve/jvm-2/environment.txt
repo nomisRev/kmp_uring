@@ -1,0 +1,9 @@
+kind: jvm
+builds: bench-baseline bench-2faecdb head
+bench-baseline: e21610e The tree of 8df8048, the last before the hardening: the benchmark's baseline ee5446ed6f49 c26e54a8d990 
+bench-2faecdb: b3513db [skip ci] The tree of 2faecdb: Attack the servers, and fix what the attacks found 966a63b4604e 9ed7d70fa343 
+head: d45b31c Inline only serveHttp's loop into the caller, and check that HotSpot compiles it 57506ce7cf46 456029b7f6eb 
+setup: server cpus 0-1, threads 2; client cpus 2-3, wrk -t2 -c256
+rounds: 5 x 10s a scenario, warm-up 10s json + 5s plaintext, fixed rate 60000/s
+cpu: Intel(R) Xeon(R) 6975P-C, 4 cpus, kernel 7.0.0-1018-aws
+java: openjdk version "25.0.5.1" 2026-11-17 LTS

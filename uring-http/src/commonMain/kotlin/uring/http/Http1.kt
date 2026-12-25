@@ -43,8 +43,10 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
         require(status in 200..999) { "A final status: $status" }
         val noContent = status == 204 || status == 304
         require(!noContent || body.isEmpty()) { "A $status response has no content" }
-        require(contentType == null || fieldValueValid(contentType)) { "A Content-Type of visible characters, spaces and tabs inside" }
-        stream?.let { return it.owner.respond(it, status, contentType, body, headers) }
+        stream?.let {
+            require(contentType == null || fieldValueValid(contentType)) { CONTENT_TYPE_INVALID }
+            return it.owner.respond(it, status, contentType, body, headers)
+        }
         check(!written) { "A response was already written" }
         if (connection.isClosing || input?.keepsConnection() == false) last = true
         val content = if (head) 0 else body.size
@@ -90,9 +92,9 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
         require(contentLength >= -1) { "A negative length: $contentLength" }
         val noContent = status == 204 || status == 304
         require(!noContent || contentLength <= 0) { "A $status response has no content" }
-        require(contentType == null || fieldValueValid(contentType)) { "A Content-Type of visible characters, spaces and tabs inside" }
         val s = stream
         if (s != null) {
+            require(contentType == null || fieldValueValid(contentType)) { CONTENT_TYPE_INVALID }
             s.owner.startStream(s, status, contentType, if (noContent) NO_LENGTH else contentLength, headers, noContent)
             return body.begin(if (s.head || noContent) NONE else H2, contentLength, noContent)
         }
@@ -125,9 +127,9 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
                 for (i in digits - 1 downTo 0) {
                     putByte(out++, HEX[(n ushr (4 * i)) and 0xF])
                 }
-                out = copy(CRLF, out)
+                out = crlf(out)
                 copyToNative(bytes, at, out, n)
-                copy(CRLF, out + n)
+                crlf(out + n)
                 connection.commit(digits + n + 4)
             } else {
                 connection.write(bytes, at, n)
@@ -148,9 +150,9 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
         require(length <= Int.MAX_VALUE)
         var at = connection.reserve(length.toInt())
         putByte(at++, '0'.code.toByte())
-        at = copy(CRLF, at)
+        at = crlf(at)
         if (trailers != null) at = fieldLines(trailers, at)
-        copy(CRLF, at)
+        crlf(at)
         connection.commit(length.toInt())
     }
 
@@ -163,47 +165,47 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
     // Content-Length when [length] is not negative, chunked when [chunked], none otherwise.
     private fun writeHead(status: Int, contentType: ByteArray?, headers: HttpFields?, length: Long, chunked: Boolean, extra: Int): Long {
         val line = statusLine(status)
-        val date = httpDate()
+        val date = httpDate(connection.epochMillis).line
         var digits = 1
         var v = length
         while (v >= 10) { v /= 10; digits++ }
 
         // Reserve once for the whole response. Sum in Long before writing through raw addresses.
-        val typeLength = if (contentType == null) 0L else CONTENT_TYPE.size.toLong() + contentType.size + CRLF.size
-        val closeLength = if (last) CONNECTION_CLOSE.size else 0
+        val typeLength = if (contentType == null) 0L else CONTENT_TYPE.length + contentType.size + 2L
+        val closeLength = if (last) CONNECTION_CLOSE.length else 0
         val framing = when {
-            length >= 0 -> CONTENT_LENGTH.size + digits + CRLF.size
-            chunked -> CHUNKED_CODING.size
+            length >= 0 -> CONTENT_LENGTH.length + digits + 2
+            chunked -> CHUNKED_CODING.length
             else -> 0
         }
-        val total = line.size + DATE.size + date.size + CRLF.size + typeLength + (headers?.lineLength() ?: 0L) + closeLength +
-            framing + CRLF.size + extra
+        val total = line.size + DATE_LINE_LENGTH + typeLength + (headers?.lineLength() ?: 0L) + closeLength + framing + 2 + extra
         require(total <= Int.MAX_VALUE)
         reservedLength = total.toInt()
         var at = connection.reserve(reservedLength)
         at = copy(line, at)
-        at = copy(DATE, at)
         at = copy(date, at)
-        at = copy(CRLF, at)
         if (contentType != null) {
-            at = copy(CONTENT_TYPE, at)
+            at = copy(CONTENT_TYPE_BYTES, at)
+            val value = at
             at = copy(contentType, at)
-            at = copy(CRLF, at)
+            // Checked where it was copied to, which Kotlin/Native reads faster than an array. Nothing is committed yet.
+            require(fieldValueAt(value, contentType.size)) { CONTENT_TYPE_INVALID }
+            at = crlf(at)
         }
         if (headers != null) at = fieldLines(headers, at)
-        if (last) at = copy(CONNECTION_CLOSE, at)
+        if (last) at = copy(CONNECTION_CLOSE_BYTES, at)
         if (length >= 0) {
-            at = copy(CONTENT_LENGTH, at)
+            at = copy(CONTENT_LENGTH_BYTES, at)
             v = length
             for (i in digits - 1 downTo 0) {
                 putByte(at + i, ('0'.code.toLong() + v % 10).toByte())
                 v /= 10
             }
-            at = copy(CRLF, at + digits)
+            at = crlf(at + digits)
         } else if (chunked) {
-            at = copy(CHUNKED_CODING, at)
+            at = copy(CHUNKED_CODING_BYTES, at)
         }
-        return copy(CRLF, at)
+        return crlf(at)
     }
 
     private fun fieldLines(fields: HttpFields, from: Long): Long {
@@ -213,14 +215,21 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
             putByte(at, ':'.code.toByte())
             putByte(at + 1, ' '.code.toByte())
             at = copy(fields.value(i), at + 2)
-            at = copy(CRLF, at)
+            at = crlf(at)
         }
         return at
     }
 
     private fun copy(bytes: ByteArray, at: Long): Long {
-        copyToNative(bytes, 0, at, bytes.size)
-        return at + bytes.size
+        val n = bytes.size
+        copyToNative(bytes, 0, at, n)
+        return at + n
+    }
+
+    private fun crlf(at: Long): Long {
+        putByte(at, '\r'.code.toByte())
+        putByte(at + 1, '\n'.code.toByte())
+        return at + 2
     }
 
     internal companion object {
@@ -234,12 +243,16 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
 
         const val NO_LENGTH = -1L
 
-        private val DATE = "Date: ".encodeToByteArray()
-        private val CONTENT_TYPE = "Content-Type: ".encodeToByteArray()
-        private val CONNECTION_CLOSE = "Connection: close\r\n".encodeToByteArray()
-        private val CONTENT_LENGTH = "Content-Length: ".encodeToByteArray()
-        private val CHUNKED_CODING = "Transfer-Encoding: chunked\r\n".encodeToByteArray()
-        private val CRLF = "\r\n".encodeToByteArray()
+        // The lengths are constants, which a release build of Kotlin/Native does not ask the runtime for.
+        private const val CONTENT_TYPE_INVALID = "A Content-Type of visible characters, spaces and tabs inside"
+        private const val CONTENT_TYPE = "Content-Type: "
+        private const val CONNECTION_CLOSE = "Connection: close\r\n"
+        private const val CONTENT_LENGTH = "Content-Length: "
+        private const val CHUNKED_CODING = "Transfer-Encoding: chunked\r\n"
+        private val CONTENT_TYPE_BYTES = CONTENT_TYPE.encodeToByteArray()
+        private val CONNECTION_CLOSE_BYTES = CONNECTION_CLOSE.encodeToByteArray()
+        private val CONTENT_LENGTH_BYTES = CONTENT_LENGTH.encodeToByteArray()
+        private val CHUNKED_CODING_BYTES = CHUNKED_CODING.encodeToByteArray()
         private val HEX = "0123456789abcdef".encodeToByteArray()
         private val REASONS = mapOf(
             200 to "OK", 201 to "Created", 204 to "No Content", 304 to "Not Modified", 400 to "Bad Request",

@@ -1175,7 +1175,7 @@ internal class Http2Connection(
             200 -> 8; 204 -> 9; 206 -> 10; 304 -> 11; 400 -> 12; 404 -> 13; 500 -> 14
             else -> 0
         }.let { index -> if (index > 0) hpackInteger(head, 0, 7, 0x80, index) else hpackNumber(head, 0, STATUS_INDEX, status.toLong()) }
-        n = hpackLiteral(head, n, DATE_INDEX, httpDate())
+        n = hpackLiteral(head, n, DATE_INDEX, httpDate(connection.epochMillis).value)
         if (contentType != null) n = hpackLiteral(head, n, CONTENT_TYPE_INDEX, contentType)
         if (headers != null) for (i in 0 until headers.size) n = hpackField(head, n, headers.name(i), headers.value(i))
         if (contentLength >= 0) n = hpackNumber(head, n, CONTENT_LENGTH_INDEX, contentLength)

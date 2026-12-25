@@ -1,31 +1,30 @@
-@file:OptIn(ExperimentalAtomicApi::class, ExperimentalTime::class)
+@file:OptIn(ExperimentalAtomicApi::class)
 
 package uring.http
 
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.time.Clock
-import kotlin.time.Duration.Companion.nanoseconds
-import kotlin.time.ExperimentalTime
-import kotlin.time.TimeSource
 
-// The Date of responses (RFC 9110, 6.6.1) as IMF-fixdate, formatted once a second and shared by all rings. A response
-// only asks the monotonic clock whether that second has ended, which allocates nothing.
-private class HttpDate(val value: ByteArray, val ends: TimeSource.Monotonic.ValueTimeMark)
+// The Date of responses (RFC 9110, 6.6.1) as IMF-fixdate, formatted once a second and shared by all rings, with the
+// field line HTTP/1.1 writes. A response gives the time its ring read when it last woke (TcpConnection.epochMillis),
+// so it reads no clock: its Date is that of the request it answers, or of the wake after it.
+internal class HttpDate(val second: Long) {
+    val value = imfFixdate(second)
+    val line = "Date: ".encodeToByteArray() + value + "\r\n".encodeToByteArray()
+}
 
-private val current = AtomicReference(HttpDate(ByteArray(0), TimeSource.Monotonic.markNow()))
+private val current = AtomicReference(HttpDate(0))
 
-internal fun httpDate(): ByteArray {
+internal fun httpDate(epochMillis: Long): HttpDate {
+    val second = epochMillis.floorDiv(1000L)
     val date = current.load()
-    if (!date.ends.hasPassedNow()) return date.value
-    val now = Clock.System.now()
-    val ends = TimeSource.Monotonic.markNow() + (1_000_000_000 - now.nanosecondsOfSecond).nanoseconds
-    val fresh = HttpDate(imfFixdate(now.epochSeconds), ends)
-    current.store(fresh)
-    return fresh.value
+    if (date.second == second) return date
+    // Rings a second apart replace each other's, a few times at most, as their clocks pass it.
+    return HttpDate(second).also { current.store(it) }
 }
 
 internal const val IMF_FIXDATE_LENGTH = 29
+internal const val DATE_LINE_LENGTH = 6 + IMF_FIXDATE_LENGTH + 2
 private const val WEEKDAYS = "ThuFriSatSunMonTueWed" // from 1970-01-01, a Thursday
 private const val MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec"
 

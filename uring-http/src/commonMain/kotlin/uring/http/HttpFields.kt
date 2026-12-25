@@ -1,5 +1,7 @@
 package uring.http
 
+import uring.getByte
+
 /**
  * Fields of a response: header fields of its own, or the trailer fields that end a streamed one (RFC 9110, 5 and 6.5).
  * Names and values are bytes, as a Content-Type is, and are checked as they are added. A name is a token in lower
@@ -22,7 +24,7 @@ class HttpFields {
 
     /** Adds the field [name]: [value], after those added before it. */
     fun add(name: ByteArray, value: ByteArray): HttpFields {
-        require(name.isNotEmpty() && name.all { TCHAR[it.toInt() and 0xFF] && it !in 'A'.code.toByte()..'Z'.code.toByte() }) {
+        require(name.isNotEmpty() && name.all { isTchar(it) && it !in 'A'.code.toByte()..'Z'.code.toByte() }) {
             "A field name is a token in lower case: ${name.decodeToString()}"
         }
         require(FORBIDDEN.none { it.contentEquals(name) }) { "The server writes ${name.decodeToString()} itself, or it is not a response's" }
@@ -67,10 +69,17 @@ class HttpFields {
 internal fun fieldValueValid(value: ByteArray): Boolean {
     if (value.isEmpty()) return true
     if (blank(value[0]) || blank(value[value.size - 1])) return false
-    for (b in value) {
-        val c = b.toInt() and 0xFF
-        if (c < 0x20 && c != 0x09 || c == 0x7F) return false
-    }
+    var i = 0
+    while (i < value.size) if (!isFieldByte(value[i++])) return false
+    return true
+}
+
+/** Whether the [length] bytes at [at] are a field value, as [fieldValueValid] checks one. */
+internal fun fieldValueAt(at: Long, length: Int): Boolean {
+    if (length == 0) return true
+    if (blank(getByte(at)) || blank(getByte(at + length - 1))) return false
+    var i = 0
+    while (i < length) if (!isFieldByte(getByte(at + i++))) return false
     return true
 }
 

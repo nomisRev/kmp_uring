@@ -5,7 +5,9 @@ import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.ExperimentalTime
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
@@ -60,9 +62,12 @@ class Proactor internal constructor(
     private var acceptRetry = 0L
     private var deadlineCheck = 0L
 
-    // The ring's clock, in milliseconds: read once per turn of the loop, after the wait.
+    // The ring's clocks, in milliseconds: read once per turn of the loop, after the wait. The monotonic one is for
+    // deadlines and timers, the wall clock for what time a connection says it is (TcpConnection.epochMillis).
     private val start = TimeSource.Monotonic.markNow()
     internal var now = 0L
+        private set
+    internal var epochMillis = 0L
         private set
     private val sendTimeout = config.sendTimeout.inWholeMilliseconds
     private var checkingDeadlines = false
@@ -195,7 +200,7 @@ class Proactor internal constructor(
             deadlineCheck = scratch + 64
             putLong(deadlineCheck, DEADLINE_CHECK_MILLIS / 1000)
             putLong(deadlineCheck + 8, DEADLINE_CHECK_MILLIS % 1000 * 1_000_000)
-            now = start.elapsedNow().inWholeMilliseconds
+            readClocks()
             wakeFd = Linux.check(syscall6(Linux.SYS_EVENTFD2, 0, Linux.SOCK_CLOEXEC), "eventfd").toInt()
             armAccept()
             armWake()
@@ -318,7 +323,7 @@ class Proactor internal constructor(
             }
             ring.enter(if (tasks.isEmpty()) 1 else 0)
             sleeping.store(false)
-            now = start.elapsedNow().inWholeMilliseconds
+            readClocks()
             ring.drain(::complete)
         }
     }
@@ -585,6 +590,12 @@ class Proactor internal constructor(
     }
 
     // --- Deadlines -------------------------------------------------------------------------------------------
+
+    @OptIn(ExperimentalTime::class)
+    private fun readClocks() {
+        now = start.elapsedNow().inWholeMilliseconds
+        epochMillis = Clock.System.now().toEpochMilliseconds()
+    }
 
     /** The time on the ring's clock [millis] from now, or [Long.MAX_VALUE] for never. */
     internal fun deadline(millis: Long): Long = if (millis >= Long.MAX_VALUE - now) Long.MAX_VALUE else now + millis

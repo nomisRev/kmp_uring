@@ -1,0 +1,80 @@
+round 1: bench-baseline
+  bench-baseline plaintext  194209 req/s, 13.87 s of server CPU in 10.04 s
+  bench-baseline json       194053 req/s, 13.87 s of server CPU in 10.04 s
+  bench-baseline pipeline16 2320281 req/s, 12.89 s of server CPU in 10.04 s
+  bench-baseline fixed-json 2522 us p99, 5.07 s of server CPU in 10.18 s
+  bench-baseline round 1:     645 uring.UringException: recv failed: errno 104
+round 1: bench-2faecdb
+  bench-2faecdb plaintext  193198 req/s, 14.43 s of server CPU in 10.04 s
+  bench-2faecdb json       194036 req/s, 14.14 s of server CPU in 10.04 s
+  bench-2faecdb pipeline16 2091636 req/s, 18.17 s of server CPU in 10.05 s
+  bench-2faecdb fixed-json 2065 us p99, 5.23 s of server CPU in 10.18 s
+round 1: head
+  head       plaintext  194546 req/s, 14.57 s of server CPU in 10.03 s
+  head       json       195317 req/s, 13.95 s of server CPU in 10.03 s
+  head       pipeline16 2109224 req/s, 16.51 s of server CPU in 10.04 s
+  head       fixed-json 1624 us p99, 5.18 s of server CPU in 10.18 s
+round 2: bench-2faecdb
+  bench-2faecdb plaintext  193431 req/s, 14.77 s of server CPU in 10.04 s
+  bench-2faecdb json       193606 req/s, 14.69 s of server CPU in 10.04 s
+  bench-2faecdb pipeline16 2090356 req/s, 18.24 s of server CPU in 10.04 s
+  bench-2faecdb fixed-json 2252 us p99, 5.35 s of server CPU in 10.18 s
+round 2: head
+  head       plaintext  193946 req/s, 14.02 s of server CPU in 10.03 s
+  head       json       194331 req/s, 14.68 s of server CPU in 10.03 s
+  head       pipeline16 2111336 req/s, 16.46 s of server CPU in 10.04 s
+  head       fixed-json 3179 us p99, 5.23 s of server CPU in 10.18 s
+round 2: bench-baseline
+  bench-baseline plaintext  197394 req/s, 13.46 s of server CPU in 10.03 s
+  bench-baseline json       197172 req/s, 14.38 s of server CPU in 10.03 s
+  bench-baseline pipeline16 2350778 req/s, 12.89 s of server CPU in 10.04 s
+  bench-baseline fixed-json 2718 us p99, 4.92 s of server CPU in 10.18 s
+  bench-baseline round 2:     686 uring.UringException: recv failed: errno 104
+round 3: head
+  head       plaintext  193734 req/s, 14.74 s of server CPU in 10.03 s
+  head       json       193337 req/s, 14.74 s of server CPU in 10.04 s
+  head       pipeline16 2114769 req/s, 16.76 s of server CPU in 10.05 s
+  head       fixed-json 2140 us p99, 5.23 s of server CPU in 10.18 s
+round 3: bench-baseline
+  bench-baseline plaintext  193477 req/s, 14.24 s of server CPU in 10.04 s
+  bench-baseline json       193633 req/s, 13.77 s of server CPU in 10.04 s
+  bench-baseline pipeline16 2316292 req/s, 12.61 s of server CPU in 10.03 s
+  bench-baseline fixed-json 1348 us p99, 4.94 s of server CPU in 10.18 s
+  bench-baseline round 3:     644 uring.UringException: recv failed: errno 104
+round 3: bench-2faecdb
+  bench-2faecdb plaintext  194017 req/s, 14.59 s of server CPU in 10.03 s
+  bench-2faecdb json       193760 req/s, 14.80 s of server CPU in 10.03 s
+  bench-2faecdb pipeline16 2099011 req/s, 18.20 s of server CPU in 10.04 s
+  bench-2faecdb fixed-json 2346 us p99, 5.38 s of server CPU in 10.18 s
+round 4: bench-baseline
+  bench-baseline plaintext  194598 req/s, 13.67 s of server CPU in 10.03 s
+  bench-baseline json       194019 req/s, 13.88 s of server CPU in 10.03 s
+  bench-baseline pipeline16 2305932 req/s, 12.82 s of server CPU in 10.04 s
+  bench-baseline fixed-json 2134 us p99, 4.98 s of server CPU in 10.18 s
+  bench-baseline round 4:     682 uring.UringException: recv failed: errno 104
+round 4: bench-2faecdb
+  bench-2faecdb plaintext  192359 req/s, 14.71 s of server CPU in 10.04 s
+  bench-2faecdb json       193929 req/s, 13.69 s of server CPU in 10.03 s
+  bench-2faecdb pipeline16 2105349 req/s, 18.16 s of server CPU in 10.04 s
+  bench-2faecdb fixed-json 1651 us p99, 5.30 s of server CPU in 10.18 s
+round 4: head
+  head       plaintext  194278 req/s, 14.03 s of server CPU in 10.04 s
+  head       json       193699 req/s, 14.52 s of server CPU in 10.03 s
+  head       pipeline16 2107348 req/s, 16.68 s of server CPU in 10.04 s
+  head       fixed-json 1877 us p99, 5.20 s of server CPU in 10.18 s
+round 5: bench-2faecdb
+  bench-2faecdb plaintext  193595 req/s, 14.69 s of server CPU in 10.04 s
+  bench-2faecdb json       195094 req/s, 14.41 s of server CPU in 10.04 s
+  bench-2faecdb pipeline16 2110464 req/s, 18.76 s of server CPU in 10.04 s
+  bench-2faecdb fixed-json 2654 us p99, 5.38 s of server CPU in 10.18 s
+round 5: head
+  head       plaintext  193412 req/s, 14.20 s of server CPU in 10.03 s
+  head       json       193671 req/s, 14.18 s of server CPU in 10.03 s
+  head       pipeline16 2122360 req/s, 16.88 s of server CPU in 10.04 s
+  head       fixed-json 1920 us p99, 5.29 s of server CPU in 10.18 s
+round 5: bench-baseline
+  bench-baseline plaintext  194639 req/s, 13.66 s of server CPU in 10.03 s
+  bench-baseline json       194312 req/s, 14.21 s of server CPU in 10.03 s
+  bench-baseline pipeline16 2320954 req/s, 12.81 s of server CPU in 10.04 s
+  bench-baseline fixed-json 3847 us p99, 5.00 s of server CPU in 10.18 s
+  bench-baseline round 5:     665 uring.UringException: recv failed: errno 104

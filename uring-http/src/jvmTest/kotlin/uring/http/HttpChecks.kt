@@ -38,6 +38,7 @@ private val X = "x".encodeToByteArray()
 
 // How HTTP connections end when the server stops (RFC 9112, 9.6). Run by scripts/check-uring.sh.
 fun main() {
+    byteClasses()
     dates()
     // A handler at work when the server stops: its response is the last, and the request behind it is not taken.
     stopping(GET + GET, LAST) { _, response, entered, go ->
@@ -74,6 +75,19 @@ fun main() {
     streamedResponses()
     pipelinedLargeResponses()
     println("HTTP checks passed")
+}
+
+// The parser's bit masks against the grammar they stand for.
+private fun byteClasses() {
+    val letters = ('0'..'9') + ('a'..'z') + ('A'..'Z')
+    val tchar = letters + "!#$%&'*+-.^_`|~".toList()
+    val host = letters + "-._~%!$&'()*+,;=:[]".toList()
+    for (c in 0..255) {
+        val b = c.toByte()
+        check(isTchar(b) == (c.toChar() in tchar)) { "tchar $c" }
+        check(isHostByte(b) == (c.toChar() in host)) { "host $c" }
+        check(isFieldByte(b) == (c in 0x21..0x7E || c >= 0x80 || c == 0x20 || c == 0x09)) { "field $c" }
+    }
 }
 
 // The Date of every response (RFC 9110, 6.6.1): IMF-fixdate as java.time formats it, from 0000 to 9999, and now.

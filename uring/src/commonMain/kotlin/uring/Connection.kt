@@ -144,6 +144,12 @@ class TcpConnection internal constructor(
         wakeReader()
     }
 
+    /**
+     * The wall clock in milliseconds since the epoch, as the ring read it when it last woke: free to read, and behind by
+     * as long as the ring has been busy since, as the Date of a response may be.
+     */
+    val epochMillis: Long get() = proactor.epochMillis
+
     /** The server has requested shutdown. Finish the current request before returning from the handler. */
     val isClosing: Boolean get() = proactor.closing
 

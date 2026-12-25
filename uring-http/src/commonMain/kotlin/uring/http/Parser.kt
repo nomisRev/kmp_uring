@@ -17,29 +17,28 @@ private const val SP: Byte = 32
 private const val HTAB: Byte = 9
 private const val COLON: Byte = 58
 
-// tchar (RFC 9110, 5.6.2).
-internal val TCHAR = BooleanArray(256).also { t ->
-    for (c in '0'..'9') t[c.code] = true
-    for (c in 'a'..'z') t[c.code] = true
-    for (c in 'A'..'Z') t[c.code] = true
-    for (c in "!#$%&'*+-.^_`|~") t[c.code] = true
-}
+// The classes of bytes the parser checks, as bit masks of ASCII: bit c of LOW for c < 64, bit c - 64 of HIGH for the
+// rest. A shift takes its count modulo 64, so one shift serves both halves. HttpChecks holds them to their definitions.
+// Each test stays within 35 bytes of bytecode, which HotSpot inlines wherever it is called.
 
-// field-vchar, SP and HTAB (RFC 9110, 5.5): what a field value may hold, obs-text included.
-private val FIELD = BooleanArray(256).also { t ->
-    for (c in 0x21..0x7E) t[c] = true
-    for (c in 0x80..0xFF) t[c] = true
-    t[SP.toInt()] = true
-    t[HTAB.toInt()] = true
-}
+// tchar (RFC 9110, 5.6.2): digits, letters and !#$%&'*+-.^_`|~.
+private const val TCHAR_LOW = 0x03FF_6CFA_0000_0000L
+private const val TCHAR_HIGH = 0x57FF_FFFF_C7FF_FFFEL
 
-// What Host may hold (RFC 9110, 7.2): the characters of uri-host and port (RFC 3986, 3.2.2), as Go checks them.
-private val HOST = BooleanArray(256).also { t ->
-    for (c in '0'..'9') t[c.code] = true
-    for (c in 'a'..'z') t[c.code] = true
-    for (c in 'A'..'Z') t[c.code] = true
-    for (c in "-._~%!$&'()*+,;=:[]") t[c.code] = true
-}
+internal fun isTchar(b: Byte): Boolean = b >= 0 && ((if (b < 64) TCHAR_LOW else TCHAR_HIGH) ushr b.toInt()) and 1L != 0L
+
+// field-vchar, SP and HTAB (RFC 9110, 5.5): what a field value may hold, obs-text (0x80 to 0xFF) included.
+private const val FIELD_LOW = -0x0000_0000_FFFF_FE00L // 0xFFFF_FFFF_0000_0200: HTAB and 0x20 to 0x3F
+private const val FIELD_HIGH = 0x7FFF_FFFF_FFFF_FFFFL
+
+internal fun isFieldByte(b: Byte): Boolean = b < 0 || ((if (b < 64) FIELD_LOW else FIELD_HIGH) ushr b.toInt()) and 1L != 0L
+
+// What Host may hold (RFC 9110, 7.2): the characters of uri-host and port (RFC 3986, 3.2.2), as Go checks them:
+// digits, letters and -._~%!$&'()*+,;=:[].
+private const val HOST_LOW = 0x2FFF_7FF2_0000_0000L
+private const val HOST_HIGH = 0x47FF_FFFE_AFFF_FFFEL
+
+internal fun isHostByte(b: Byte): Boolean = b >= 0 && ((if (b < 64) HOST_LOW else HOST_HIGH) ushr b.toInt()) and 1L != 0L
 
 private val HOST_NAME = "host".encodeToByteArray()
 private val CONTENT_LENGTH = "content-length".encodeToByteArray()
@@ -201,17 +200,26 @@ class HttpRequest internal constructor() {
         headers[i + 3] = valueLength
     }
 
+    // Counted loops, not over indices: Kotlin/Native would make the range an object, and then the call a GC frame.
     internal fun equalsAt(start: Int, length: Int, expected: ByteArray): Boolean {
         if (length != expected.size) return false
-        for (i in expected.indices) if (getByte(base + start + i) != expected[i]) return false
+        val at = base + start
+        var i = 0
+        while (i < length) {
+            if (getByte(at + i) != expected[i]) return false
+            i++
+        }
         return true
     }
 
     internal fun equalsIgnoreCaseAt(start: Int, length: Int, lowercase: ByteArray): Boolean {
         if (length != lowercase.size) return false
-        for (i in lowercase.indices) {
-            val b = getByte(base + start + i).toInt()
-            if ((if (b in 'A'.code..'Z'.code) b + 32 else b) != lowercase[i].toInt()) return false
+        val at = base + start
+        var i = 0
+        while (i < length) {
+            val b = getByte(at + i).toInt()
+            if ((if (b >= 'A'.code && b <= 'Z'.code) b + 32 else b) != lowercase[i].toInt()) return false
+            i++
         }
         return true
     }
@@ -252,7 +260,7 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     val method = p
 
     // request-line = method SP request-target SP HTTP-version CRLF (RFC 9112, 3)
-    while (p < end && TCHAR[getByte(p).toInt() and 0xFF]) p++
+    p = tcharsEnd(p, end)
     if (p == end) return HEAD_INCOMPLETE
     if (p == method || getByte(p) != SP) return BAD_REQUEST
     request.methodStart = (method - address).toInt()
@@ -274,9 +282,10 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     if (getInt32(p) != HTTP_ || getByte(p + 4) != '/'.code.toByte() || getByte(p + 5) != '1'.code.toByte() ||
         getByte(p + 6) != '.'.code.toByte()
     ) return BAD_REQUEST
-    request.minorVersion = when (getByte(p + 7)) {
-        '0'.code.toByte() -> 0
-        in '1'.code.toByte()..'9'.code.toByte() -> 1
+    val minor = getByte(p + 7).toInt()
+    request.minorVersion = when {
+        minor == '0'.code -> 0
+        minor >= '1'.code && minor <= '9'.code -> 1
         else -> return BAD_REQUEST
     }
     if (getByte(p + 8) != CR || getByte(p + 9) != LF) return BAD_REQUEST
@@ -299,14 +308,14 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
             break
         }
         val name = p
-        while (p < end && TCHAR[getByte(p).toInt() and 0xFF]) p++
+        p = tcharsEnd(p, end)
         if (p == end) return HEAD_INCOMPLETE
         if (p == name || getByte(p) != COLON) return BAD_REQUEST
         val nameLength = (p - name).toInt()
         p++
         while (p < end && (getByte(p) == SP || getByte(p) == HTAB)) p++
         val value = p
-        while (p < end && FIELD[getByte(p).toInt() and 0xFF]) p++
+        p = fieldBytesEnd(p, end)
         if (p == end) return HEAD_INCOMPLETE
         if (getByte(p) != CR) return BAD_REQUEST
         if (p + 1 == end) return HEAD_INCOMPLETE
@@ -328,7 +337,7 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
             4 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, HOST_NAME)) {
                 // One Host, whose value is a host and port or empty (RFC 9112, 3.2).
                 if (++hosts > 1) return BAD_REQUEST
-                for (i in 0 until valueLength) if (!HOST[getByte(value + i).toInt() and 0xFF]) return BAD_REQUEST
+                if (!hostBytes(value, valueEnd)) return BAD_REQUEST
             }
             // One Content-Length, of digits (RFC 9110, 8.6): a list of them, even of one value, is refused.
             14 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, CONTENT_LENGTH)) {
@@ -367,6 +376,30 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     request.expectContinue = expect && request.minorVersion == 1
     request.keepAlive = keepAlive && !close
     return (p - address).toInt()
+}
+
+// The loops over bytes of a class, each a function of its own: HotSpot compiles one whole even where it is called from
+// a parse that has used up its budget for inlining, which every read of memory takes a large part of.
+
+/** Where the bytes from [from] to [end] stop being tchars. */
+private fun tcharsEnd(from: Long, end: Long): Long {
+    var p = from
+    while (p < end && isTchar(getByte(p))) p++
+    return p
+}
+
+/** Where the bytes from [from] to [end] stop being a field value's. */
+private fun fieldBytesEnd(from: Long, end: Long): Long {
+    var p = from
+    while (p < end && isFieldByte(getByte(p))) p++
+    return p
+}
+
+/** Whether the bytes from [from] to [end] are all a Host's. */
+private fun hostBytes(from: Long, end: Long): Boolean {
+    var p = from
+    while (p < end) if (!isHostByte(getByte(p++))) return false
+    return true
 }
 
 // What the Transfer-Encoding lines list, in their order.
@@ -433,14 +466,14 @@ internal fun chunkSize(at: Long, length: Int): Long {
         if (p == length || getByte(at + p) != ';'.code.toByte()) return -1
         p = whitespace(at, p + 1, length)
         val name = p
-        while (p < length && TCHAR[getByte(at + p).toInt() and 0xFF]) p++
+        while (p < length && isTchar(getByte(at + p))) p++
         if (p == name) return -1
         val afterName = whitespace(at, p, length)
         if (afterName == length || getByte(at + afterName) != '='.code.toByte()) continue
         p = whitespace(at, afterName + 1, length)
         p = if (p < length && getByte(at + p) == '"'.code.toByte()) quotedString(at, p, length) else {
             val value = p
-            while (p < length && TCHAR[getByte(at + p).toInt() and 0xFF]) p++
+            while (p < length && isTchar(getByte(at + p))) p++
             if (p == value) -1 else p
         }
         if (p < 0) return -1
@@ -484,9 +517,9 @@ private fun quotedString(at: Long, from: Int, length: Int): Int {
 /** Whether the [length] bytes at [at] are a field line without CRLF (RFC 9112, 5), as a trailer's is. */
 internal fun fieldLine(at: Long, length: Int): Boolean {
     var p = 0
-    while (p < length && TCHAR[getByte(at + p).toInt() and 0xFF]) p++
+    while (p < length && isTchar(getByte(at + p))) p++
     if (p == 0 || p == length || getByte(at + p) != COLON) return false
-    for (i in p + 1 until length) if (!FIELD[getByte(at + i).toInt() and 0xFF]) return false
+    for (i in p + 1 until length) if (!isFieldByte(getByte(at + i))) return false
     return true
 }
 
