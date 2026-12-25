@@ -1,0 +1,13 @@
+server,scenario,round,rps,p50_us,p90_us,p99_us,p999_us,max_us,errors,non2xx
+uring-jvm,plaintext,1,753095.1,308,530,749,1739,6674,0,0
+uring-jvm,json,1,806168.4,280,508,744,1598,4412,0,0
+uring-jvm,plaintext-pipelined-16,1,15766219.0,127,293,653,1787,5020,0,0
+uring-jvm,fixed-rate-json,1,59988.150251531806,546,1098,2111,5598,27409,0,0
+uring-jvm,plaintext,2,742196.1,324,518,653,1053,3745,69,0
+uring-jvm,json,2,738792.9,330,514,657,1309,11830,0,0
+uring-jvm,plaintext-pipelined-16,2,15655393.0,128,289,594,1340,4968,20,0
+uring-jvm,fixed-rate-json,2,59990.414463464775,526,1083,2217,6288,11407,0,0
+uring-jvm,plaintext,3,796083.3,287,511,745,1587,3943,0,0
+uring-jvm,json,3,719668.3,341,523,646,979,2181,0,0
+uring-jvm,plaintext-pipelined-16,3,6447915.2,407,1939,6781,25143,66195,226,0
+uring-jvm,fixed-rate-json,3,59990.330420689854,474,1452,5350,11574,17891,0,0

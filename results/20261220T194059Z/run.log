@@ -1,0 +1,164 @@
+== uring-native
+  started in 75 ms, idle RSS 146792 kB
+  plaintext        round 1      582702 req/s  p99   4958 us
+  json             round 1      543843 req/s  p99   5113 us
+  plaintext-pipelined-16 round 1     5640036 req/s  p99   8272 us
+  fixed-rate-json  round 1       59979 req/s  p99   3924 us
+  plaintext        round 2      574308 req/s  p99   5143 us
+  json             round 2      526007 req/s  p99   5114 us
+  plaintext-pipelined-16 round 2     4956468 req/s  p99   8619 us
+  fixed-rate-json  round 2       59989 req/s  p99   3502 us
+  plaintext        round 3      600397 req/s  p99   4662 us
+  json             round 3      528945 req/s  p99   5028 us
+  plaintext-pipelined-16 round 3     5421764 req/s  p99   8478 us
+  fixed-rate-json  round 3       59993 req/s  p99   2438 us
+  peak RSS 165960 kB, 550.9 CPU s for 293316477 requests
+== uring-jvm
+  started in 185 ms, idle RSS 209508 kB
+  plaintext        round 1      644082 req/s  p99    748 us
+  json             round 1      617025 req/s  p99    864 us
+  plaintext-pipelined-16 round 1    11687454 req/s  p99    596 us
+  fixed-rate-json  round 1       59988 req/s  p99   2255 us
+  plaintext        round 2      718703 req/s  p99    674 us
+  json             round 2      696183 req/s  p99    749 us
+  plaintext-pipelined-16 round 2    11718439 req/s  p99    633 us
+  fixed-rate-json  round 2       59991 req/s  p99   2166 us
+  plaintext        round 3      724847 req/s  p99    635 us
+  json             round 3      716516 req/s  p99    650 us
+  plaintext-pipelined-16 round 3    12247397 req/s  p99    625 us
+  fixed-rate-json  round 3       59987 req/s  p99   2107 us
+  peak RSS 384500 kB, 565.4 CPU s for 599259200 requests
+== kronos-native
+  started in 72 ms, idle RSS 14188 kB
+  plaintext        round 1      602548 req/s  p99    654 us
+  json             round 1      533540 req/s  p99   2737 us
+  plaintext-pipelined-16 round 1     9157288 req/s  p99    574 us
+  fixed-rate-json  round 1       59992 req/s  p99   2052 us
+  plaintext        round 2      682427 req/s  p99   1186 us
+  json             round 2      522201 req/s  p99   2761 us
+  plaintext-pipelined-16 round 2     8870139 req/s  p99    645 us
+  fixed-rate-json  round 2       59993 req/s  p99   2095 us
+  plaintext        round 3      612427 req/s  p99    680 us
+  json             round 3      539319 req/s  p99   2600 us
+  plaintext-pipelined-16 round 3     9717574 req/s  p99    601 us
+  fixed-rate-json  round 3       59990 req/s  p99   2235 us
+  peak RSS 153024 kB, 569.1 CPU s for 471261598 requests
+== kronos-jvm
+  started in 194 ms, idle RSS 86384 kB
+  plaintext        round 1      548302 req/s  p99   2691 us
+  json             round 1      552312 req/s  p99   4303 us
+  plaintext-pipelined-16 round 1    12332126 req/s  p99   2190 us
+  fixed-rate-json  round 1       59986 req/s  p99   2583 us
+  plaintext        round 2      641922 req/s  p99    697 us
+  json             round 2      677716 req/s  p99    716 us
+  plaintext-pipelined-16 round 2    11002940 req/s  p99   2714 us
+  fixed-rate-json  round 2       59993 req/s  p99   2217 us
+  plaintext        round 3      656712 req/s  p99    819 us
+  json             round 3      613598 req/s  p99    722 us
+  plaintext-pipelined-16 round 3    12363108 req/s  p99    780 us
+  fixed-rate-json  round 3       59989 req/s  p99   2445 us
+  peak RSS 373128 kB, 532.8 CPU s for 593530545 requests
+== netty-epoll
+  started in 248 ms, idle RSS 83868 kB
+  plaintext        round 1      428808 req/s  p99   1921 us
+  json             round 1      415970 req/s  p99   1422 us
+  plaintext-pipelined-16 round 1     1961943 req/s  p99  12249 us
+  fixed-rate-json  round 1       59987 req/s  p99   3314 us
+  plaintext        round 2      426319 req/s  p99   3490 us
+  json             round 2      427136 req/s  p99   3454 us
+  plaintext-pipelined-16 round 2     2062256 req/s  p99   4201 us
+  fixed-rate-json  round 2       59991 req/s  p99   4247 us
+  plaintext        round 3      449265 req/s  p99   1381 us
+  json             round 3      420265 req/s  p99   1349 us
+  plaintext-pipelined-16 round 3     2161642 req/s  p99   3681 us
+  fixed-rate-json  round 3       59991 req/s  p99   4648 us
+  peak RSS 274744 kB, 564.0 CPU s for 134003588 requests
+== netty-io_uring
+  started in 238 ms, idle RSS 84588 kB
+  plaintext        round 1      459607 req/s  p99   1433 us
+  json             round 1      462922 req/s  p99   1123 us
+  plaintext-pipelined-16 round 1     2445340 req/s  p99      0 us
+  fixed-rate-json  round 1       59989 req/s  p99   2181 us
+  plaintext        round 2      530815 req/s  p99    922 us
+  json             round 2      522842 req/s  p99    894 us
+  plaintext-pipelined-16 round 2     2479764 req/s  p99   3323 us
+  fixed-rate-json  round 2       59986 req/s  p99   2338 us
+  plaintext        round 3      527917 req/s  p99    938 us
+  json             round 3      527235 req/s  p99    767 us
+  plaintext-pipelined-16 round 3     2612769 req/s  p99   3273 us
+  fixed-rate-json  round 3       59989 req/s  p99   2112 us
+  peak RSS 289188 kB, 569.0 CPU s for 161237618 requests
+== wasm-wasi
+  started in 110 ms, idle RSS 69564 kB
+  plaintext        round 1       60064 req/s  p99  11505 us
+  json             round 1       33179 req/s  p99  31420 us
+  plaintext-pipelined-16 round 1       92758 req/s  p99  44091 us
+  fixed-rate-json  round 1       31363 req/s  p99 7063257 us
+  plaintext        round 2       58748 req/s  p99  12723 us
+  json             round 2       32905 req/s  p99  31737 us
+  plaintext-pipelined-16 round 2       92970 req/s  p99  43966 us
+  fixed-rate-json  round 2       31430 req/s  p99 7092065 us
+  plaintext        round 3       58066 req/s  p99  12128 us
+  json             round 3       32975 req/s  p99  31878 us
+  plaintext-pipelined-16 round 3       93204 req/s  p99  43826 us
+  fixed-rate-json  round 3       31367 req/s  p99 7096753 us
+  peak RSS 91484 kB, 180.7 CPU s for 9735440 requests
+### plaintext
+
+| Server | req/s (median) | range | p50 ms | p99 ms | p99.9 ms | errors | non-2xx |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| uring-native | 582,702 | 574,308–600,397 | 0.40 | 4.96 | 7.54 | 0 | 0 |
+| uring-jvm | 718,703 | 644,082–724,847 | 0.34 | 0.67 | 1.22 | 0 | 0 |
+| kronos-native | 612,427 | 602,548–682,427 | 0.40 | 0.68 | 1.10 | 0 | 0 |
+| kronos-jvm | 641,922 | 548,302–656,712 | 0.38 | 0.82 | 3.87 | 230 | 0 |
+| netty-epoll | 428,808 | 426,319–449,265 | 0.54 | 1.92 | 12.12 | 165 | 0 |
+| netty-io_uring | 527,917 | 459,607–530,815 | 0.46 | 0.94 | 3.52 | 0 | 0 |
+| wasm-wasi | 58,748 | 58,066–60,064 | 4.17 | 12.13 | 25.11 | 0 | 0 |
+
+### json
+
+| Server | req/s (median) | range | p50 ms | p99 ms | p99.9 ms | errors | non-2xx |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| uring-native | 528,945 | 526,007–543,843 | 0.45 | 5.11 | 7.67 | 208 | 0 |
+| uring-jvm | 696,183 | 617,025–716,516 | 0.36 | 0.75 | 2.26 | 0 | 0 |
+| kronos-native | 533,540 | 522,201–539,319 | 0.43 | 2.74 | 4.26 | 0 | 0 |
+| kronos-jvm | 613,598 | 552,312–677,716 | 0.40 | 0.72 | 1.48 | 0 | 0 |
+| netty-epoll | 420,265 | 415,970–427,136 | 0.58 | 1.42 | 5.08 | 0 | 0 |
+| netty-io_uring | 522,842 | 462,922–527,235 | 0.47 | 0.89 | 3.39 | 0 | 0 |
+| wasm-wasi | 32,975 | 32,905–33,179 | 6.93 | 31.74 | 34.50 | 0 | 0 |
+
+### plaintext-pipelined-16
+
+| Server | req/s (median) | range | p50 ms | p99 ms | p99.9 ms | errors | non-2xx |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| uring-native | 5,421,764 | 4,956,468–5,640,036 | 0.45 | 8.48 | 9.77 | 0 | 0 |
+| uring-jvm | 11,718,439 | 11,687,454–12,247,397 | 0.17 | 0.62 | 1.72 | 0 | 0 |
+| kronos-native | 9,157,288 | 8,870,139–9,717,574 | 0.23 | 0.60 | 0.83 | 0 | 0 |
+| kronos-jvm | 12,332,126 | 11,002,940–12,363,108 | 0.16 | 2.19 | 5.63 | 378 | 0 |
+| netty-epoll | 2,062,256 | 1,961,943–2,161,642 | 1.07 | 4.20 | 103.71 | 0 | 0 |
+| netty-io_uring | 2,479,764 | 2,445,340–2,612,769 | 0.89 | 3.27 | 4.91 | 0 | 0 |
+| wasm-wasi | 92,970 | 92,758–93,204 | 23.43 | 43.97 | 49.63 | 0 | 0 |
+
+### fixed-rate-json
+
+| Server | req/s (median) | range | p50 ms | p99 ms | p99.9 ms | errors | non-2xx |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| uring-native | 59,989 | 59,979–59,993 | 0.56 | 3.50 | 9.56 | 0 | 0 |
+| uring-jvm | 59,988 | 59,987–59,991 | 0.56 | 2.17 | 5.86 | 0 | 0 |
+| kronos-native | 59,992 | 59,990–59,993 | 0.55 | 2.10 | 5.01 | 0 | 0 |
+| kronos-jvm | 59,989 | 59,986–59,993 | 0.54 | 2.44 | 8.21 | 0 | 0 |
+| netty-epoll | 59,991 | 59,987–59,991 | 0.35 | 4.25 | 6.81 | 0 | 0 |
+| netty-io_uring | 59,989 | 59,986–59,989 | 0.59 | 2.18 | 7.28 | 0 | 0 |
+| wasm-wasi | 31,367 | 31,363–31,430 | 3552.43 | 7092.06 | 7152.58 | 0 | 0 |
+
+### Resources
+
+| Server | startup ms | idle RSS MiB | peak RSS MiB | CPU s | requests | requests per CPU s |
+|---|---:|---:|---:|---:|---:|---:|
+| uring-native | 75 | 143 | 162 | 551 | 293,316,477 | 532,431 |
+| uring-jvm | 185 | 205 | 375 | 565 | 599,259,200 | 1,059,885 |
+| kronos-native | 72 | 14 | 149 | 569 | 471,261,598 | 828,082 |
+| kronos-jvm | 194 | 84 | 364 | 533 | 593,530,545 | 1,113,984 |
+| netty-epoll | 248 | 82 | 268 | 564 | 134,003,588 | 237,595 |
+| netty-io_uring | 238 | 83 | 282 | 569 | 161,237,618 | 283,370 |
+| wasm-wasi | 110 | 68 | 89 | 181 | 9,735,440 | 53,876 |
