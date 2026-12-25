@@ -47,6 +47,28 @@ def values(kind, build, scenario, value):
             if r["kind"] == kind and r["build"] == build and r["scenario"] == scenario}
 
 
+def ratios(kind, build, reference, scenario, value):
+    """The ratio of build to reference in each round on each machine."""
+    base, other = values(kind, reference, scenario, value), values(kind, build, scenario, value)
+    return {k: other[k] / base[k] for k in other if k in base and base[k] > 0 and other[k] > 0}
+
+
+def per_machine(ratios, machines):
+    return [median([v for (m, _), v in ratios.items() if m == machine]) for machine in machines
+            if any(m == machine for m, _ in ratios)]
+
+
+# The columns when there are more than two builds.
+WIDE = {
+    "plaintext, req/s": "plaintext req/s",
+    "plaintext, CPU µs a request": "plaintext CPU µs",
+    "json, CPU µs a request": "json CPU µs",
+    "pipelined x16, req/s": "pipelined req/s",
+    "pipelined x16, CPU µs a request": "pipelined CPU µs",
+    "fixed-rate json, p50 µs": "fixed-rate p50 µs",
+}
+
+
 def number(v):
     return f"{v:,.0f}" if v >= 100 else f"{v:.2f}"
 
@@ -63,20 +85,38 @@ for kind in sorted({r["kind"] for r in results}):
     reference, others = builds[0], builds[1:]
     rounds = {r["round"] for r in results if r["kind"] == kind}
     print(f"## {kind}: {len(machines)} machine{'s' if len(machines) > 1 else ''}, {len(rounds)} rounds each\n")
-    print(f"| | {reference} |" + "".join(f" {b} | change | machines | rounds |" for b in others))
-    print("|---|---:|" + "---:|---:|---|---|" * len(others))
-    for label, scenario, value in METRICS:
-        base = values(kind, reference, scenario, value)
-        line = f"| {label} | {number(median(base.values()))} |"
-        for b in others:
-            other = values(kind, b, scenario, value)
-            ratios = {k: other[k] / base[k] for k in other if k in base and base[k] > 0 and other[k] > 0}
-            per_machine = [median([v for (m, _), v in ratios.items() if m == machine]) for machine in machines
-                           if any(m == machine for m, _ in ratios)]
-            line += (f" {number(median(other.values()))} | **{change(median(ratios.values()))}** |"
-                     f" {', '.join(change(v) for v in per_machine)} |"
-                     f" {change(min(ratios.values()))} to {change(max(ratios.values()))} |") if ratios else " — | | | |"
-        print(line)
+    if len(others) == 1:
+        print(f"| | {reference} |" + "".join(f" {b} | change | machines | rounds |" for b in others))
+        print("|---|---:|" + "---:|---:|---|---|" * len(others))
+        for label, scenario, value in METRICS:
+            base = values(kind, reference, scenario, value)
+            line = f"| {label} | {number(median(base.values()))} |"
+            for b in others:
+                r = ratios(kind, b, reference, scenario, value)
+                line += (f" {number(median(values(kind, b, scenario, value).values()))} | **{change(median(r.values()))}** |"
+                         f" {', '.join(change(v) for v in per_machine(r, machines))} |"
+                         f" {change(min(r.values()))} to {change(max(r.values()))} |") if r else " — | | | |"
+            print(line)
+    else:
+        # A row a build: its median and, after the reference's row, its change from the reference with the range of
+        # the machines' medians.
+        shown = [m for m in METRICS if m[0] in WIDE]
+        print("| build | " + " | ".join(WIDE[m[0]] for m in shown) + " |")
+        print("|---|" + "---:|" * len(shown))
+        for b in builds:
+            cells = []
+            for label, scenario, value in shown:
+                v = number(median(values(kind, b, scenario, value).values()))
+                r = ratios(kind, b, reference, scenario, value) if b != reference else {}
+                if r:
+                    machine = per_machine(r, machines)
+                    v += f" **{change(median(r.values()))}** ({change(min(machine))} to {change(max(machine))})"
+                cells.append(v)
+            print(f"| {b} | " + " | ".join(cells) + " |")
+        print()
+        for b in builds:
+            commit = next((e[b] for e in environments.values() if e["kind"] == kind and b in e), "unknown")
+            print(f"- {b}: {commit.split('  ')[0]}")
     print("\nServer CPUs busy, the median over rounds and machines:")
     for b in builds:
         busy = {s: median(float(r["cpu_s"]) / float(r["wall_s"]) for r in results

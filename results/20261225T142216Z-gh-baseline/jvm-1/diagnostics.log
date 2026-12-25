@@ -1,0 +1,55 @@
+round 1: before
+  before     plaintext  379280 req/s, 15.36 s of server CPU in 10.04 s
+  before     json       388043 req/s, 15.39 s of server CPU in 10.04 s
+  before     pipeline16 3916565 req/s, 14.54 s of server CPU in 10.04 s
+  before     fixed-json 668 us p99, 2.93 s of server CPU in 10.16 s
+  before round 1:     596 uring.UringException: recv failed: errno 104
+round 1: after
+  after      plaintext  356985 req/s, 19.88 s of server CPU in 10.04 s
+  after      json       320821 req/s, 19.97 s of server CPU in 10.04 s
+  after      pipeline16 1168481 req/s, 20.04 s of server CPU in 10.04 s
+  after      fixed-json 802 us p99, 4.49 s of server CPU in 10.16 s
+round 2: after
+  after      plaintext  353865 req/s, 19.96 s of server CPU in 10.04 s
+  after      json       308842 req/s, 19.96 s of server CPU in 10.05 s
+  after      pipeline16 1160556 req/s, 20.03 s of server CPU in 10.05 s
+  after      fixed-json 889 us p99, 4.48 s of server CPU in 10.16 s
+round 2: before
+  before     plaintext  385032 req/s, 15.17 s of server CPU in 10.04 s
+  before     json       391707 req/s, 15.16 s of server CPU in 10.04 s
+  before     pipeline16 3900909 req/s, 14.76 s of server CPU in 10.04 s
+  before     fixed-json 605 us p99, 2.95 s of server CPU in 10.16 s
+  before round 2:     725 uring.UringException: recv failed: errno 104
+round 3: before
+  before     plaintext  376073 req/s, 15.25 s of server CPU in 10.04 s
+  before     json       381988 req/s, 15.08 s of server CPU in 10.04 s
+  before     pipeline16 3856522 req/s, 14.73 s of server CPU in 10.04 s
+  before     fixed-json 628 us p99, 2.94 s of server CPU in 10.16 s
+  before round 3:     687 uring.UringException: recv failed: errno 104
+round 3: after
+  after      plaintext  342890 req/s, 19.98 s of server CPU in 10.04 s
+  after      json       316050 req/s, 19.95 s of server CPU in 10.04 s
+  after      pipeline16 1113320 req/s, 20.03 s of server CPU in 10.04 s
+  after      fixed-json 846 us p99, 4.50 s of server CPU in 10.17 s
+round 4: after
+  after      plaintext  325803 req/s, 19.96 s of server CPU in 10.04 s
+  after      json       312614 req/s, 19.94 s of server CPU in 10.04 s
+  after      pipeline16 1121205 req/s, 20.02 s of server CPU in 10.03 s
+  after      fixed-json 1184 us p99, 4.55 s of server CPU in 10.17 s
+round 4: before
+  before     plaintext  380865 req/s, 15.21 s of server CPU in 10.04 s
+  before     json       375091 req/s, 15.42 s of server CPU in 10.04 s
+  before     pipeline16 3848944 req/s, 14.93 s of server CPU in 10.04 s
+  before     fixed-json 622 us p99, 2.98 s of server CPU in 10.16 s
+  before round 4:     598 uring.UringException: recv failed: errno 104
+round 5: before
+  before     plaintext  378835 req/s, 15.19 s of server CPU in 10.04 s
+  before     json       374762 req/s, 15.34 s of server CPU in 10.04 s
+  before     pipeline16 3866626 req/s, 14.73 s of server CPU in 10.04 s
+  before     fixed-json 682 us p99, 2.98 s of server CPU in 10.17 s
+  before round 5:     706 uring.UringException: recv failed: errno 104
+round 5: after
+  after      plaintext  335772 req/s, 19.97 s of server CPU in 10.03 s
+  after      json       304164 req/s, 19.95 s of server CPU in 10.04 s
+  after      pipeline16 1208841 req/s, 20.02 s of server CPU in 10.04 s
+  after      fixed-json 11446 us p99, 4.72 s of server CPU in 10.17 s

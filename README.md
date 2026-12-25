@@ -263,6 +263,23 @@ and status counts per round. `results/<time>/summary.md` has the medians.
 If wrk reports zero for a percentile in any round, the summary omits that percentile. The raw CSV retains
 the reported values. Pipeline latency covers a whole batch of 16 responses.
 
+`bench/ab.sh` compares builds of uring-app, the JVM server or the Native one, on one machine: each round starts
+every build afresh in an order that rotates, and runs the same four scenarios, each with the server's CPU time, so a
+change shows as a ratio measured on one machine. `bench/ab-summary.py` combines machines: the median ratio, each
+machine's, and the range of every round's. `.github/workflows/bench.yml` runs it on GitHub's x86-64 runners, three for
+each server by default, two CPUs for the server and two for wrk and oha, when asked or after a push whose message says
+`[bench]`; its `builds` are refs, the first the reference. Runners differ, from Intel Xeon to AMD EPYC, so their absolute rates do
+not compare, but their ratios do: in [the first run](results/20261225T142216Z-gh-baseline/summary.md) the Native
+runners agreed within a point. That run compared 8df8048, before TLS, HTTP/2, deadlines, bodies and the hardening
+(`bench-baseline` is a branch with its tree), with the build of dea5068. Plaintext and json lost 3% on both servers; the CPU time a request rose 8-13% on Native and
+40-53% on the JVM, and pipelined requests lost 33% on Native and 59% on the JVM.
+
+```sh
+mkdir -p /tmp/a && cp uring-app/build/libs/uring-app-all.jar uring-app/build/bin/linuxArm64/releaseExecutable/uring-app.kexe /tmp/a
+bench/ab.sh jvm before=/tmp/a after=/tmp/b                       # builds staged so, two or more
+gh workflow run bench.yml -f builds="bench-baseline head" -f rounds=5
+```
+
 The containers seccomp profile is unconfined, as Docker's default refuses the io_uring system calls.
 
 ## Caveats
