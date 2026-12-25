@@ -1,0 +1,8 @@
+date: Sun Dec 20 21:06:55 UTC 2026
+git: aa4acb8ea8c6f62ccee11c4054b3f4c8af96f38d
+kron: d874cf86d1602a8d89bd2c081b8ccce3a70d37eb
+docker: 29.7.2 kernel 7.0.12-linuxkit 16 cpus 16745033728 bytes
+host: Apple M4 Max
+server cpus 0-3, threads 4; client cpus 4-15, wrk -t12 -c256
+rounds 3 x 15s, warmup 20s, fixed rate 60000/s (oha -w); JVM_OPTS -Xmx512m
+openjdk version "25.0.5.1" 2026-11-17 LTS
