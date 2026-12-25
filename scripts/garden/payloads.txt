@@ -1,0 +1,54 @@
+# Payloads for scripts/garden.sh check, one stream per line, aimed at the rules of uring-http's parser.
+# REPL syntax (escapes like \r\n, \x00), a Python bytes literal, or a list of bytes literals
+# (pieces sent one after another, with a read in between).
+GET / HTTP/1.1\r\nHost: a\r\n\r\n
+GET / HTTP/1.0\r\n\r\n
+GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\nGET /2 HTTP/1.0\r\nHost: a\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nGET /after-close HTTP/1.1\r\nHost: a\r\n\r\n
+[b"GET / HTTP/1.1\r\nHo", b"st: a\r\n\r\n"]
+[b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"GET /2 HTTP/1.1\r\nHost: a\r\n\r\n"]
+GET / HTTP/1.1\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nTest: a\r\nTest: b\r\n\r\n
+GET / HTTP/1.1\nHost: a\n\n
+GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n folded\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nX : y\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\n X: y\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nX:\ty \t\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nX: \x80\xff\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\n: empty-name\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nZ
+GET / HTTP/1.1\r\nHost: a\r\nContent-Length: \r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +0\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0, 0\r\n\r\n
+POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n
+GET  / HTTP/1.1\r\nHost: a\r\n\r\n
+GET / HTTP/1.1 \r\nHost: a\r\n\r\n
+GET /a b HTTP/1.1\r\nHost: a\r\n\r\n
+GET http://a/b?c HTTP/1.1\r\nHost: a\r\n\r\n
+GET * HTTP/1.1\r\nHost: a\r\n\r\n
+get / HTTP/1.1\r\nHost: a\r\n\r\n
+GET / http/1.1\r\nHost: a\r\n\r\n
+GET / HTTP/1.2\r\nHost: a\r\n\r\n
+GET / HTTP/2.0\r\nHost: a\r\n\r\n
+GET / HTTP/0.9\r\n\r\n
+GET /\r\n\r\n
+\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+GET / HTTP/1.1\r\nHost: a\r\n\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n
+GET / HTTP/1.1\r\nHost: a b\r\n\r\n
+GET / HTTP/1.1\r\nHost: a/b\r\n\r\n
+GET / HTTP/1.1\r\nHost:\r\n\r\n
+GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n
+GET / HTTP/1.9\r\nHost: a\r\n\r\n
+\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+[b"GET / HTTP/1.1\r\nHost: a\r\n\r\n\r", b"\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n"]
+\nGET / HTTP/1.1\r\nHost: a\r\n\r\n
+GET :* HTTP/1.1\r\nHost: a\r\n\r\n
+GET ! HTTP/1.1\r\nHost: a\r\n\r\n

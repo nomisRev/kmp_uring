@@ -1,0 +1,24 @@
+["before","1",{},{"200":360000}]
+before round 1 server exceptions
+["panama","1",{},{"200":360000}]
+panama round 1 server exceptions
+    994 uring.UringException: recv failed: errno 104
+["jni","1",{},{"200":360000}]
+jni round 1 server exceptions
+    925 uring.UringException: recv failed: errno 104
+["panama","2",{},{"200":360000}]
+panama round 2 server exceptions
+    443 uring.UringException: recv failed: errno 104
+["jni","2",{},{"200":360000}]
+jni round 2 server exceptions
+    651 uring.UringException: recv failed: errno 104
+["before","2",{},{"200":360000}]
+before round 2 server exceptions
+["jni","3",{},{"200":360000}]
+jni round 3 server exceptions
+    976 uring.UringException: recv failed: errno 104
+["before","3",{},{"200":360000}]
+before round 3 server exceptions
+["panama","3",{},{"200":360000}]
+panama round 3 server exceptions
+   1014 uring.UringException: recv failed: errno 104

@@ -1,0 +1,2 @@
+server,startup_ms,idle_rss_kb,peak_rss_kb,cpu_s,requests
+uring-jvm,193,211860,379400,527.1,643112591
