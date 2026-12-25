@@ -1,0 +1,10 @@
+Order rotates across rounds. Fresh JVM each time. Server CPUs 0-3, client CPUs 4-15.
+Java -Xmx512m, 4 pinned proactors. Warm-up 10s JSON + 5s plaintext.
+6s per wrk scenario. wrk -t12 -c256. oha -n360000 -c64 -q60000 --latency-correction.
+SHA-256 before, after
+147dabd7d5e94a999917f67659f925178a13bd044420872d7c8d28bcfd990d81
+9e0c5cc1194f3cd817ade512fb066a09d70a4ae521b82e62d05775f44ca5e1eb
+29.7.2 kernel 7.0.12-linuxkit 16 cpus
+openjdk version "25.0.5.1" 2026-11-17 LTS
+OpenJDK Runtime Environment Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS)
+OpenJDK 64-Bit Server VM Temurin-25.0.5.1+2 (build 25.0.5.1+2-LTS, mixed mode, sharing)
