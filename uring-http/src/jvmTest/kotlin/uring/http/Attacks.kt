@@ -150,9 +150,17 @@ private class Attack(val name: String) {
         if (!alive()) return fail("the server exited")
         sample()
         probes.close()
-        // Past the linger of the connections the server closed.
+        // Past the linger of the connections the server closed, then until its file descriptors are back, for up to
+        // 30 s more: with one CPU and checked memory, a thousand connections of 100 streams took over 3 s to close.
         Thread.sleep(3000)
-        val fdsAfter = fds()
+        var fdsAfter = fds()
+        val closing = System.nanoTime()
+        while (fdsAfter > fdsBefore && System.nanoTime() - closing < 30_000_000_000) {
+            Thread.sleep(100)
+            fdsAfter = fds()
+        }
+        val late = (System.nanoTime() - closing) / 1_000_000
+        if (late >= 100 && fdsAfter <= fdsBefore) notes.add("file descriptors back ${3000 + late} ms after the attack")
         val after = rssKiB()
         val grew = peak - before
         val each = if (connections > 0) ", %.1f KiB a connection".format(grew.toDouble() / connections) else ""
