@@ -1,6 +1,7 @@
 package uring.http
 
 import uring.getByte
+import uring.getLong
 
 /**
  * Fields of a response: header fields of its own, or the trailer fields that end a streamed one (RFC 9110, 5 and 6.5).
@@ -74,10 +75,22 @@ internal fun fieldValueValid(value: ByteArray): Boolean {
     return true
 }
 
-/** Whether the [length] bytes at [at] are a field value, as [fieldValueValid] checks one. */
+/**
+ * Whether the [length] bytes at [at] are a field value, as [fieldValueValid] checks one: eight a read, the last eight
+ * overlapping the others, and a byte at a time when they are fewer or hold a control, which may be HTAB.
+ */
 internal fun fieldValueAt(at: Long, length: Int): Boolean {
     if (length == 0) return true
     if (blank(getByte(at)) || blank(getByte(at + length - 1))) return false
+    if (length >= 8) {
+        var found = controls(getLong(at + length - 8))
+        var i = 0
+        while (length - i > 8) {
+            found = found or controls(getLong(at + i))
+            i += 8
+        }
+        if (found == 0L) return true
+    }
     var i = 0
     while (i < length) if (!isFieldByte(getByte(at + i++))) return false
     return true

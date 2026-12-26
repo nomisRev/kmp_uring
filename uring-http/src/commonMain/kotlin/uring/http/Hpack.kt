@@ -19,16 +19,25 @@ private val STATIC = arrayOf(
     "if-unmodified-since", "", "last-modified", "", "link", "", "location", "", "max-forwards", "", "proxy-authenticate", "",
     "proxy-authorization", "", "range", "", "referer", "", "refresh", "", "retry-after", "", "server", "", "set-cookie", "",
     "strict-transport-security", "", "transfer-encoding", "", "user-agent", "", "vary", "", "via", "", "www-authenticate", "",
-).map { it.encodeToByteArray() }
+).map { it.encodeToByteArray() }.toTypedArray()
 
 private const val STATIC_ENTRIES = 61
+
+// What 8.2.1 of RFC 9113 says of a field's name and value, found once for each string: the name is one a regular field
+// may have, the value is valid. HeaderList keeps it for each field; the decoder for each entry of its tables.
+private const val REGULAR_NAME = 1
+private const val VALID_VALUE = 2
+
+private val STATIC_CHECKS = IntArray(STATIC_ENTRIES) {
+    checksOf(STATIC[2 * it], STATIC[2 * it].size, STATIC[2 * it + 1], STATIC[2 * it + 1].size)
+}
 internal const val CONTENT_LENGTH_INDEX = 28
 internal const val CONTENT_TYPE_INDEX = 31
 internal const val DATE_INDEX = 33
 internal const val STATUS_INDEX = 8
 
 // The Huffman code (Appendix B). It is canonical, so the length of each symbol's code defines it; 256 is EOS.
-private val LENGTHS = intArrayOf(
+internal val HUFFMAN_LENGTHS = intArrayOf(
     13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
     6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
     13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
@@ -41,15 +50,24 @@ private val LENGTHS = intArrayOf(
 )
 private const val EOS = 256
 
-// The decoding tree: node n has its child for a 0 bit at 2n and for a 1 bit at 2n + 1. A child below 0 is the leaf of
-// symbol -child - 1. The code is complete, so every child is set.
-private val TREE = IntArray(2 * EOS).also { tree ->
+// The decoder reads a byte at a time. Its state is the node of the code's tree it has reached: the bits read since
+// the last symbol. Entry 256 * state + byte of [HUFFMAN_DECODE] holds the state after the byte in bits 0-7, the
+// symbols the byte ends in bits 8-15 and 16-23, and their number in bits 24-25: at most 2, since no code is shorter
+// than 5 bits. [HUFFMAN_ACCEPT] marks a state at which a string may end: at most 7 bits since the last symbol, all ones,
+// which is the start of EOS (5.2). A byte that ends EOS holds [HUFFMAN_FAIL] alone.
+private const val HUFFMAN_FAIL = 1 shl 26
+private const val HUFFMAN_ACCEPT = 1 shl 27
+
+private val HUFFMAN_DECODE = IntArray(256 * 256).also { table ->
+    // The tree: node n has its child for a 0 bit at 2n and for a 1 bit at 2n + 1. A child below 0 is the leaf of
+    // symbol -child - 1. The code is complete, so every child is set, and its 257 leaves leave 256 nodes.
+    val tree = IntArray(2 * EOS)
     var code = 0L
     var length = 0
     var nodes = 1
-    for (symbol in (0..EOS).sortedWith(compareBy({ LENGTHS[it] }, { it }))) {
-        code = code shl (LENGTHS[symbol] - length)
-        length = LENGTHS[symbol]
+    for (symbol in (0..EOS).sortedWith(compareBy({ HUFFMAN_LENGTHS[it] }, { it }))) {
+        code = code shl (HUFFMAN_LENGTHS[symbol] - length)
+        length = HUFFMAN_LENGTHS[symbol]
         var node = 0
         for (bit in length - 1 downTo 1) {
             val child = 2 * node + ((code ushr bit) and 1).toInt()
@@ -59,41 +77,62 @@ private val TREE = IntArray(2 * EOS).also { tree ->
         tree[2 * node + (code and 1).toInt()] = -symbol - 1
         code++
     }
+    val accept = BooleanArray(EOS)
+    var ones = 0
+    repeat(8) {
+        accept[ones] = true
+        ones = tree[2 * ones + 1]
+    }
+    for (state in 0 until EOS) {
+        for (byte in 0 until 256) {
+            var node = state
+            var entry = 0
+            for (bit in 7 downTo 0) {
+                val next = tree[2 * node + ((byte ushr bit) and 1)]
+                if (next >= 0) {
+                    node = next
+                    continue
+                }
+                if (next == -EOS - 1) {
+                    entry = HUFFMAN_FAIL
+                    break
+                }
+                val count = (entry ushr 24) and 3
+                entry = (entry or ((-next - 1) shl (8 + 8 * count))) + (1 shl 24)
+                node = 0
+            }
+            table[256 * state + byte] =
+                if (entry == HUFFMAN_FAIL) entry else entry or node or (if (accept[node]) HUFFMAN_ACCEPT else 0)
+        }
+    }
 }
 
 /**
- * Decodes the Huffman-coded [length] bytes at [src] into [dst], which holds at least `length * 8 / 5` bytes: the decoded
- * length, or -1 when they hold EOS or end in more than 7 bits, or in bits that are not the start of EOS (5.2).
+ * Decodes the Huffman-coded [length] bytes at [src] into [dst], which holds at least `length * 8 / 5 + 1` bytes: the
+ * decoded length, or -1 when they hold EOS or end in more than 7 bits, or in bits that are not the start of EOS (5.2).
  */
 internal fun huffmanDecode(src: Long, length: Int, dst: ByteArray): Int {
+    val table = HUFFMAN_DECODE
+    var entry = HUFFMAN_ACCEPT
     var n = 0
-    var node = 0
-    var bits = 0
-    var ones = true
-    for (i in 0 until length) {
-        val b = getByte(src + i).toInt()
-        for (shift in 7 downTo 0) {
-            val bit = (b ushr shift) and 1
-            val next = TREE[2 * node + bit]
-            if (next < 0) {
-                if (next == -EOS - 1) return -1
-                dst[n++] = (-next - 1).toByte()
-                node = 0
-                bits = 0
-                ones = true
-            } else {
-                node = next
-                bits++
-                if (bit == 0) ones = false
-            }
-        }
+    var i = 0
+    while (i < length) {
+        entry = table[((entry and 0xFF) shl 8) or (getByte(src + i).toInt() and 0xFF)]
+        if (entry == HUFFMAN_FAIL) return -1
+        // Both symbols, written whether the byte ends them or not, so that their number takes no branch: the second
+        // lands at most at n + 1, below length * 8 / 5 + 1.
+        dst[n] = (entry ushr 8).toByte()
+        dst[n + 1] = (entry ushr 16).toByte()
+        n += (entry ushr 24) and 3
+        i++
     }
-    return if (bits <= 7 && ones) n else -1
+    return if (entry and HUFFMAN_ACCEPT != 0) n else -1
 }
 
 /**
  * Decoded header fields. Their bytes lie in native memory at [base], so that an [HttpRequest] can read them in place;
- * a field that does not fit marks the list [tooLarge] instead.
+ * a field that does not fit marks the list [tooLarge] instead. With each field it keeps what 8.2.1 of RFC 9113 says of
+ * its name and value, which the decoder found: see [nameRegular] and [valueValid].
  */
 internal class HeaderList {
     val base: Long = NativeMemory.allocate(MAX_HEAD.toLong())
@@ -104,11 +143,18 @@ internal class HeaderList {
     var tooLarge = false
         private set
     private val offsets = IntArray(4 * MAX_FIELDS)
+    private val checks = IntArray(MAX_FIELDS)
 
     fun nameStart(i: Int) = offsets[4 * i]
     fun nameLength(i: Int) = offsets[4 * i + 1]
     fun valueStart(i: Int) = offsets[4 * i + 2]
     fun valueLength(i: Int) = offsets[4 * i + 3]
+
+    /** Whether field [i]'s name is one a regular field may have: lowercase visible characters, without a colon. */
+    fun nameRegular(i: Int) = checks[i] and REGULAR_NAME != 0
+
+    /** Whether field [i]'s value has no NUL, CR or LF, and no whitespace at either end. */
+    fun valueValid(i: Int) = checks[i] and VALID_VALUE != 0
 
     fun clear() {
         length = 0
@@ -116,7 +162,8 @@ internal class HeaderList {
         tooLarge = false
     }
 
-    fun add(name: ByteArray, nameLength: Int, value: ByteArray, valueLength: Int) {
+    /** Adds a field, with [checks] of its name and value: see [nameRegular] and [valueValid]. */
+    fun add(name: ByteArray, nameLength: Int, value: ByteArray, valueLength: Int, checks: Int) {
         if (tooLarge || count == MAX_FIELDS || nameLength + valueLength > MAX_HEAD - length) {
             tooLarge = true
             return
@@ -125,6 +172,7 @@ internal class HeaderList {
         offsets[4 * count + 1] = nameLength
         offsets[4 * count + 2] = append(value, valueLength)
         offsets[4 * count + 3] = valueLength
+        this.checks[count] = checks
         count++
     }
 
@@ -144,15 +192,44 @@ internal class HeaderList {
     }
 }
 
+private fun checksOf(name: ByteArray, nameLength: Int, value: ByteArray, valueLength: Int) =
+    (if (regularName(name, nameLength)) REGULAR_NAME else 0) or (if (validValue(value, valueLength)) VALID_VALUE else 0)
+
+private fun regularName(name: ByteArray, length: Int): Boolean {
+    if (length == 0) return false
+    var i = 0
+    while (i < length) {
+        val b = name[i].toInt() and 0xFF
+        if (b <= 0x20 || b in 0x41..0x5A || b >= 0x7F || b == ':'.code) return false
+        i++
+    }
+    return true
+}
+
+private fun validValue(value: ByteArray, length: Int): Boolean {
+    var i = 0
+    while (i < length) {
+        val b = value[i].toInt()
+        if (b == 0 || b == '\n'.code || b == '\r'.code) return false
+        i++
+    }
+    if (length == 0) return true
+    val first = value[0].toInt()
+    val last = value[length - 1].toInt()
+    return first != ' '.code && first != '\t'.code && last != ' '.code && last != '\t'.code
+}
+
 /** The receiving end of one connection's header compression: its dynamic table (2.3.2). */
 internal class HpackDecoder {
     // The server leaves SETTINGS_HEADER_TABLE_SIZE at its default, so a size update may not go above it (4.2).
     private var capacity = DEFAULT_TABLE_SIZE
     private var size = 0
 
-    // The dynamic table as a ring, its newest entry at [first]. An entry takes at least 32 octets (4.1).
+    // The dynamic table as a ring, its newest entry at [first], with the checks of each. An entry takes at least 32
+    // octets (4.1).
     private val names = arrayOfNulls<ByteArray>(DEFAULT_TABLE_SIZE / 32)
     private val values = arrayOfNulls<ByteArray>(DEFAULT_TABLE_SIZE / 32)
+    private val checks = IntArray(DEFAULT_TABLE_SIZE / 32)
     private var first = 0
     private var entries = 0
 
@@ -198,7 +275,7 @@ internal class HpackDecoder {
         val index = integer(7)
         val name = name(index) ?: return false
         val value = value(index)!!
-        fields.add(name, name.size, value, value.size)
+        fields.add(name, name.size, value, value.size, checksAt(index))
         return true
     }
 
@@ -208,17 +285,23 @@ internal class HpackDecoder {
         if (index < 0) return false
         val fieldName: ByteArray
         val nameLength: Int
+        val nameRegular: Boolean
         if (index == 0) {
             name = string(name) ?: return false
             fieldName = name
             nameLength = stringLength
+            nameRegular = regularName(fieldName, nameLength)
         } else {
             fieldName = name(index) ?: return false
             nameLength = fieldName.size
+            nameRegular = checksAt(index) and REGULAR_NAME != 0
         }
         value = string(value) ?: return false
-        fields.add(fieldName, nameLength, value, stringLength)
-        if (indexing) insert(if (index == 0) fieldName.copyOf(nameLength) else fieldName, value.copyOf(stringLength))
+        val checks = (if (nameRegular) REGULAR_NAME else 0) or (if (validValue(value, stringLength)) VALID_VALUE else 0)
+        fields.add(fieldName, nameLength, value, stringLength, checks)
+        if (indexing) {
+            insert(if (index == 0) fieldName.copyOf(nameLength) else fieldName, value.copyOf(stringLength), checks)
+        }
         return true
     }
 
@@ -234,16 +317,21 @@ internal class HpackDecoder {
         else -> null
     }
 
+    // The checks of entry [index], which [name] has found.
+    private fun checksAt(index: Int): Int =
+        if (index <= STATIC_ENTRIES) STATIC_CHECKS[index - 1] else checks[slot(index - STATIC_ENTRIES - 1)]
+
     private fun slot(age: Int) = (first + age) % names.size
 
     // 4.4: an entry larger than the table empties it.
-    private fun insert(name: ByteArray, value: ByteArray) {
+    private fun insert(name: ByteArray, value: ByteArray, checks: Int) {
         val entry = name.size + value.size + 32
         evict(capacity - entry)
         if (entry > capacity) return
         first = (first - 1 + names.size) % names.size
         names[first] = name
         values[first] = value
+        this.checks[first] = checks
         entries++
         size += entry
     }

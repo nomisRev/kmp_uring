@@ -9,8 +9,10 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -22,6 +24,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import uring.NativeMemory
 import uring.Server
 import uring.UringConfig
@@ -37,6 +40,8 @@ private val LARGE = "/large".encodeToByteArray()
 private val FAIL = "/fail".encodeToByteArray()
 private val HANG = "/hang".encodeToByteArray()
 private val STUBBORN = "/stubborn".encodeToByteArray()
+private val TIMEOUT = "/timeout".encodeToByteArray()
+private val COMPLETION = "/completion".encodeToByteArray()
 private val ECHO = "/echo".encodeToByteArray()
 private val COUNT = "/count".encodeToByteArray()
 private val TEXT = "text/plain".encodeToByteArray()
@@ -72,9 +77,11 @@ private const val PADDED = 8
 // HEAD, and frames split anywhere. Run by scripts/check-uring.sh.
 fun main() {
     hpack()
+    huffman()
     val hangCancelled = CountDownLatch(1)
     val streamCancelled = CountDownLatch(1)
     val lateBodies = LinkedBlockingQueue<Long>()
+    val jobsCompleted = CountDownLatch(1)
     val server = Server(UringConfig(port = PORT, threads = 1)) {
         it.serveHttp { request, response ->
             when {
@@ -87,6 +94,11 @@ fun main() {
                 request.pathEquals(LARGE) -> response.respond(200, null, BODY)
                 request.pathEquals(FAIL) -> error("a failing HTTP/2 handler")
                 request.pathEquals(STUBBORN) -> withContext(NonCancellable) { delay(400) }
+                request.pathEquals(TIMEOUT) -> withTimeout(50) { awaitCancellation() }
+                request.pathEquals(COMPLETION) -> {
+                    currentCoroutineContext().job.invokeOnCompletion { if (it == null) jobsCompleted.countDown() }
+                    response.respond(200, TEXT, HELLO)
+                }
                 request.pathEquals(ECHO) -> response.respond(200, null, request.readBody())
                 request.pathEquals(COUNT) -> {
                     var length = 0L
@@ -135,9 +147,11 @@ fun main() {
         }
     }.started()
     streamsRunAtOnce()
+    fieldsChecked()
     largeBodyWaitsForWindows()
     handlerFailureResetsItsStream()
     resetCancelsHandler(hangCancelled)
+    handlerJobs(jobsCompleted)
     resetHandlersCount()
     bodies()
     framesSplitAnywhere()
@@ -150,6 +164,7 @@ fun main() {
     framesAfterServerReset()
     check(runBlocking { server.stop(5.seconds) })
     stopEndsWithGoAway()
+    endWaitsForHandlers()
     secondGoAwayKeepsLastStream()
     idleEndsWithGoAway()
     windowsGrow()
@@ -195,6 +210,158 @@ private fun hpack() {
         "018118", // padding that is not the start of EOS
         "0185616263", // a string longer than the block
     )) check(decode(HpackDecoder(), invalid) == null) { invalid }
+}
+
+// The Huffman decoder, a byte at a time, against the walk of the code's tree a bit at a time that it replaced: on each
+// symbol and EOS; on each byte after each node of the tree the decoder can be at when a byte starts, which covers each
+// entry of its table; on random text, which must decode to itself; and on random bytes and broken codes, which the
+// two must decode alike or refuse alike.
+private fun huffman() {
+    val lengths = HUFFMAN_LENGTHS
+    val codes = LongArray(257)
+    // The tree as huffmanDecode had it, with the bits that lead to each node, and how many.
+    val tree = IntArray(2 * 256)
+    val paths = LongArray(256)
+    val depths = IntArray(256)
+    var code = 0L
+    var length = 0
+    var nodes = 1
+    for (symbol in (0..256).sortedWith(compareBy({ lengths[it] }, { it }))) {
+        code = code shl (lengths[symbol] - length)
+        length = lengths[symbol]
+        codes[symbol] = code
+        var node = 0
+        for (bit in length - 1 downTo 1) {
+            val child = 2 * node + ((code ushr bit) and 1).toInt()
+            if (tree[child] == 0) {
+                tree[child] = nodes++
+                paths[tree[child]] = code ushr bit
+                depths[tree[child]] = length - bit
+            }
+            node = tree[child]
+        }
+        tree[2 * node + (code and 1).toInt()] = -symbol - 1
+        code++
+    }
+    check(nodes == 256 && tree.all { it != 0 })
+
+    fun reference(src: ByteArray): ByteArray? {
+        val dst = ByteArray(src.size * 8 / 5 + 1)
+        var n = 0
+        var node = 0
+        var bits = 0
+        var ones = true
+        for (b in src) {
+            for (shift in 7 downTo 0) {
+                val bit = (b.toInt() ushr shift) and 1
+                val next = tree[2 * node + bit]
+                if (next < 0) {
+                    if (next == -256 - 1) return null
+                    dst[n++] = (-next - 1).toByte()
+                    node = 0
+                    bits = 0
+                    ones = true
+                } else {
+                    node = next
+                    bits++
+                    if (bit == 0) ones = false
+                }
+            }
+        }
+        return if (bits <= 7 && ones) dst.copyOf(n) else null
+    }
+
+    val address = NativeMemory.allocate(4096)
+    fun ours(src: ByteArray): ByteArray? {
+        copyToNative(src, 0, address, src.size)
+        val dst = ByteArray(src.size * 8 / 5 + 1)
+        val n = huffmanDecode(address, src.size, dst)
+        return if (n < 0) null else dst.copyOf(n)
+    }
+
+    fun hex(bytes: ByteArray?) = bytes?.joinToString("") { "%02x".format(it) }
+    var compared = 0
+    fun same(src: ByteArray): ByteArray? {
+        val decoded = ours(src)
+        check(decoded contentEquals reference(src)) { "${hex(src)}: ${hex(decoded)}, the tree's ${hex(reference(src))}" }
+        compared++
+        return decoded
+    }
+
+    class Bits {
+        val out = ByteArrayOutputStream()
+        var byte = 0
+        var count = 0
+        fun put(value: Long, n: Int) {
+            for (i in n - 1 downTo 0) {
+                byte = (byte shl 1) or ((value ushr i) and 1).toInt()
+                if (++count == 8) {
+                    out.write(byte)
+                    byte = 0
+                    count = 0
+                }
+            }
+        }
+        // Pads with the start of EOS (5.2).
+        fun bytes(): ByteArray {
+            if (count > 0) put((1L shl (8 - count)) - 1, 8 - count)
+            return out.toByteArray()
+        }
+    }
+    fun encode(text: ByteArray) =
+        Bits().apply { for (b in text) put(codes[b.toInt() and 0xFF], lengths[b.toInt() and 0xFF]) }.bytes()
+
+    try {
+        for (symbol in 0 until 256) {
+            val text = byteArrayOf(symbol.toByte())
+            check(same(encode(text)) contentEquals text) { "symbol $symbol" }
+        }
+        check(same(Bits().apply { put(codes[256], 30) }.bytes()) == null) { "EOS" }
+
+        // Five bits of '0' a time bring a node's bits to the start of a byte.
+        val random = Random(7541)
+        for (node in 0 until 256) {
+            for (byte in 0 until 256) {
+                for (tail in 0..1) {
+                    val bits = Bits()
+                    repeat(5 * ((8 - depths[node] % 8) % 8) % 8) { bits.put(codes['0'.code], 5) }
+                    bits.put(paths[node], depths[node])
+                    check(bits.count == 0)
+                    bits.put(byte.toLong(), 8)
+                    if (tail == 1) bits.put(random.nextInt(256).toLong(), 8)
+                    same(bits.bytes())
+                }
+            }
+        }
+
+        val alphabets = listOf(
+            ByteArray(256) { it.toByte() },
+            ByteArray(95) { (it + 32).toByte() },
+            "abcdefghijklmnopqrstuvwxyz0123456789-_./:=?&%".encodeToByteArray(),
+            byteArrayOf(0, 10, 13, 127, -1, -128),
+        )
+        repeat(20_000) {
+            val alphabet = alphabets[it % alphabets.size]
+            val text = ByteArray(random.nextInt(200)) { alphabet[random.nextInt(alphabet.size)] }
+            val encoded = encode(text)
+            check(same(encoded) contentEquals text) { "${hex(text)} from ${hex(encoded)}" }
+            if (encoded.isEmpty()) return@repeat
+            // Broken: a bit flipped, a byte short, a byte of padding more, or a last byte at random.
+            val bit = random.nextInt(8 * encoded.size)
+            same(encoded.copyOf().also { e -> e[bit / 8] = (e[bit / 8].toInt() xor (0x80 ushr (bit % 8))).toByte() })
+            same(encoded.copyOf(encoded.size - 1))
+            same(encoded + (-1).toByte())
+            same(encoded.copyOf().also { e -> e[e.size - 1] = random.nextInt(256).toByte() })
+        }
+        repeat(100_000) { same(random.nextBytes(random.nextInt(41))) }
+        for (a in 0 until 256) {
+            same(byteArrayOf(a.toByte()))
+            for (b in 0 until 256) same(byteArrayOf(a.toByte(), b.toByte()))
+        }
+    } finally {
+        NativeMemory.free(address, 4096)
+    }
+    println("Huffman: $compared strings decode as the tree does")
 }
 
 private fun decode(decoder: HpackDecoder, hex: String): String? {
@@ -249,6 +416,59 @@ private fun largeBodyWaitsForWindows() = H2().use { c ->
     check(rest.body.toByteArray().contentEquals(BODY.copyOfRange(received, BODY.size)))
 }
 
+// A field that 8.2.1 or 8.2.2 makes malformed resets its stream with PROTOCOL_ERROR, a pseudo-header field's too; fields
+// that come close are served.
+private fun fieldsChecked() = H2().use { c ->
+    var id = 1
+    for (malformed in listOf(
+        "x-a" to "a\u0000b", "x-a" to "a\rb", "x-a" to "a\nb", "x-a" to " a", "x-a" to "a ", "x-a" to "\ta", "x-a" to "a\t",
+        "x-a" to " ", "X-a" to "b", "x a" to "b", "x:a" to "b", "x\u007fa" to "b", "x\u0001a" to "b", "" to "b",
+        "connection" to "close", "upgrade" to "h2c", "te" to "gzip", ":path" to "/plaintext ",
+    )) {
+        val path = if (malformed.first == ":path") malformed.second else "/plaintext"
+        c.request(id, path, extra = if (malformed.first == ":path") emptyList() else listOf(malformed))
+        val answer = c.statusAndReset(id)
+        check(answer == "0 1") { "$malformed: $answer" }
+        id += 2
+    }
+    for (served in listOf(
+        "x-a" to "", "x-a" to "a b", "x-a" to "a\tb", "x-a" to "!~\u007f", "te" to "trailers", "x-0_9.a!#$%&'*+^`|~" to "b",
+    )) {
+        c.request(id, "/plaintext", extra = listOf(served))
+        check(c.responses(id).single().second.status == 200) { "$served" }
+        id += 2
+    }
+    // The same from the tables: fields that enter the dynamic table (6.2.1) and come back by index (6.1), and a name from
+    // either table with a value of its own.
+    fun literal(first: Int, name: String, value: String) = byteArrayOf(first.toByte(), name.length.toByte()) +
+        name.encodeToByteArray() + byteArrayOf(value.length.toByte()) + value.encodeToByteArray()
+    fun nameIndexed(first: ByteArray, value: String) = first + byteArrayOf(value.length.toByte()) + value.encodeToByteArray()
+    for ((field, served) in listOf(
+        literal(0x40, "x-a", "a ") to false,
+        byteArrayOf(0xBE.toByte()) to false, // x-a: "a "
+        literal(0x40, "X-b", "b") to false,
+        byteArrayOf(0xBE.toByte()) to false, // X-b: b
+        literal(0x40, "x-c", "c") to true,
+        byteArrayOf(0xBE.toByte()) to true, // x-c: c
+        byteArrayOf(0xC0.toByte()) to false, // x-a: "a ", the third newest
+        nameIndexed(byteArrayOf(0x0F, 43), " x") to false, // user-agent, static entry 58
+        nameIndexed(byteArrayOf(0x0F, 43), "x") to true,
+        nameIndexed(byteArrayOf(0x7F, 0), "v") to false, // X-b, entry 63, with incremental indexing
+        byteArrayOf(0xBE.toByte()) to false, // X-b: v
+        nameIndexed(byteArrayOf(0x7F, 0), "v") to true, // x-c, entry 63 now
+        byteArrayOf(0xBE.toByte()) to true, // x-c: v
+    )) {
+        c.frame(HEADERS, END_HEADERS or END_STREAM, id, requestBlock("GET", "/plaintext", emptyList()) + field)
+        if (served) {
+            check(c.responses(id).single().second.status == 200) { "stream $id" }
+        } else {
+            val answer = c.statusAndReset(id)
+            check(answer == "0 1") { "stream $id: $answer" }
+        }
+        id += 2
+    }
+}
+
 // A handler that throws resets its stream only, and is reported like a failed connection.
 private fun handlerFailureResetsItsStream() = H2().use { c ->
     val err = System.err
@@ -274,6 +494,18 @@ private fun resetCancelsHandler(cancelled: CountDownLatch) = H2().use { c ->
     check(cancelled.await(2, TimeUnit.SECONDS)) { "the handler of a reset stream runs on" }
     c.request(3, "/plaintext")
     check(c.responses(3).single().second.status == 200)
+}
+
+// Each handler has a Job of its own, which completes when the handler returns, and in which withTimeout cancels: a
+// timeout the handler does not catch resets its stream with CANCEL, and the connection goes on.
+private fun handlerJobs(completed: CountDownLatch) = H2().use { c ->
+    c.request(1, "/completion")
+    check(c.responses(1).single().second.text == "Hello, World!")
+    check(completed.await(2, TimeUnit.SECONDS)) { "the Job of a handler that returned did not complete" }
+    c.request(3, "/timeout")
+    check(c.responses(3).single().second.reset == 8) // CANCEL
+    c.request(5, "/plaintext")
+    check(c.responses(5).single().second.text == "Hello, World!")
 }
 
 // A handler that runs on after a reset holds its place among the 100 streams, so that resets cannot pile them up
@@ -580,6 +812,33 @@ private fun stopEndsWithGoAway() {
         check(goAway.type == GOAWAY && int32(goAway.payload) == 0)
         check(idle.nextOrNull() == null)
     }
+}
+
+// A handler that runs on once its connection has ended, as a finally block can, holds the connection's end, and so
+// the server's stop, until it returns; its request stays readable until then.
+private fun endWaitsForHandlers() {
+    val started = CountDownLatch(1)
+    val lingered = AtomicBoolean(false)
+    val server = Server(UringConfig(port = PORT, threads = 1)) {
+        it.serveHttp { request, _ ->
+            try {
+                started.countDown()
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    delay(400)
+                    lingered.set(request.pathEquals(HANG))
+                }
+            }
+        }
+    }.started()
+    H2().use { c ->
+        c.request(1, "/hang")
+        check(started.await(2, TimeUnit.SECONDS))
+    }
+    Thread.sleep(100)
+    check(runBlocking { server.stop(5.seconds) })
+    check(lingered.get()) { "the server stopped while a handler of an ended connection ran on" }
 }
 
 // HttpTimeouts.idle: while no handler runs, the connection waits on the client, and a GOAWAY ends it after that long,

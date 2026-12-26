@@ -1,0 +1,150 @@
+round 1: bench-baseline
+  bench-baseline plaintext  296844 req/s, 17.04 s of server CPU in 10.04 s
+  bench-baseline json       302626 req/s, 19.65 s of server CPU in 10.04 s
+  bench-baseline pipeline16 2862021 req/s, 19.96 s of server CPU in 10.04 s
+  bench-baseline fixed-json 755 us p99, 4.10 s of server CPU in 10.18 s
+  bench-baseline round 1:       6     at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:       1     at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:       2     at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:       1     at 4   uring-app.kexe                      0x2a8d77           kfun:uring.Proactor.Proactor$start$1.$<bridge-DN>invoke(){}#internal + 23 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:       2     at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:       1     at 8   libc.so.6                           0x7fc7a3100873     0x0 + 140495410956403 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:     779 uring.UringException: recv failed: errno 104
+  bench-baseline round 1:       2 uring.UringException: recv failed: errno 104    at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 
+  bench-baseline round 1:       2 uring.UringException: recv failed: errno 104    at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 
+  bench-baseline round 1:       1 uring.UringException: recv failed: errno 104    at 4   uring-app.kexe                      0x2a8d77           kfun:uring.Proactor.Proactor$start$1.$<bridge-DN>invoke(){}#internal + 23 
+  bench-baseline round 1:       4 uring.UringException: recv failed: errno 104    at 6   uring-app.kexe                      0x2c7e7d           _ZN6Worker19processQueueElementEb + 1709 
+  bench-baseline round 1:       1 uring.UringException: recv failed: errno 104    at 7   uring-app.kexe                      0x2c773c           _ZN12_GLOBAL__N_113workerRoutineEPv + 108 
+  bench-baseline round 1:       1 uring.UringException: recv failed: errno 104    at 8   libc.so.6                           0x7fc7a3100873     0x0 + 140495410956403 
+  bench-baseline round 1:       3 uring.UringException: recv failed: errno 104uring.UringException: recv failed: errno 104
+round 1: d45b31caa917857e1abcd961084ba941fc4d1935
+  d45b31caa917857e1abcd961084ba941fc4d1935 plaintext  298307 req/s, 19.85 s of server CPU in 10.03 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 json       280301 req/s, 19.73 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 pipeline16 1763957 req/s, 19.97 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 fixed-json 1113 us p99, 4.50 s of server CPU in 10.20 s
+round 1: head
+  head       plaintext  297723 req/s, 19.36 s of server CPU in 10.03 s
+  head       json       290429 req/s, 19.87 s of server CPU in 10.04 s
+  head       pipeline16 2898753 req/s, 19.91 s of server CPU in 10.03 s
+  head       fixed-json 792 us p99, 4.42 s of server CPU in 10.19 s
+round 2: d45b31caa917857e1abcd961084ba941fc4d1935
+  d45b31caa917857e1abcd961084ba941fc4d1935 plaintext  301583 req/s, 19.82 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 json       275224 req/s, 19.68 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 pipeline16 1832653 req/s, 19.95 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 fixed-json 1015 us p99, 4.68 s of server CPU in 10.18 s
+round 2: head
+  head       plaintext  306230 req/s, 19.23 s of server CPU in 10.03 s
+  head       json       295018 req/s, 19.84 s of server CPU in 10.04 s
+  head       pipeline16 2911297 req/s, 19.84 s of server CPU in 10.03 s
+  head       fixed-json 1453 us p99, 4.40 s of server CPU in 10.19 s
+round 2: bench-baseline
+  bench-baseline plaintext  305578 req/s, 17.30 s of server CPU in 10.03 s
+  bench-baseline json       300857 req/s, 19.43 s of server CPU in 10.03 s
+  bench-baseline pipeline16 2955071 req/s, 19.97 s of server CPU in 10.03 s
+  bench-baseline fixed-json 754 us p99, 4.06 s of server CPU in 10.19 s
+  bench-baseline round 2:       2     at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 uring.UringException: recv failed: errno 104
+  bench-baseline round 2:       2     at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 uring.UringException: recv failed: errno 104
+  bench-baseline round 2:       1     at 6   uring-app.kexe                      0x2c7e7d           _ZN6Worker19processQueueElementEb + 1709 uring.UringException: recv failed: errno 104
+  bench-baseline round 2:     734 uring.UringException: recv failed: errno 104
+  bench-baseline round 2:       1 uring.UringException: recv failed: errno 104    at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 
+  bench-baseline round 2:       4 uring.UringException: recv failed: errno 104    at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 
+  bench-baseline round 2:       1 uring.UringException: recv failed: errno 104    at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 
+  bench-baseline round 2:       1 uring.UringException: recv failed: errno 104    at 3   uring-app.kexe                      0x2a3cad           kfun:uring.Proactor.Proactor$start$1.invoke#internal + 10301 
+  bench-baseline round 2:       1 uring.UringException: recv failed: errno 104    at 7   uring-app.kexe                      0x2c773c           _ZN12_GLOBAL__N_113workerRoutineEPv + 108 
+  bench-baseline round 2:       1 uring.UringException: recv failed: errno 104    at 8   libc.so.6                           0x7fd6e8cd1873     0x0 + 140561005484147 
+  bench-baseline round 2:       2 uring.UringException: recv failed: errno 104    at 9   libc.so.6                           0x7fd6e8d5eb0b     0x0 + 140561006062347 
+  bench-baseline round 2:       1 uring.UringException: recv failed: errno 104uring.UringException: recv failed: errno 104
+round 3: head
+  head       plaintext  306634 req/s, 19.43 s of server CPU in 10.03 s
+  head       json       287538 req/s, 19.87 s of server CPU in 10.03 s
+  head       pipeline16 2876332 req/s, 19.94 s of server CPU in 10.04 s
+  head       fixed-json 764 us p99, 4.34 s of server CPU in 10.19 s
+round 3: bench-baseline
+  bench-baseline plaintext  305494 req/s, 17.10 s of server CPU in 10.03 s
+  bench-baseline json       303421 req/s, 19.69 s of server CPU in 10.03 s
+  bench-baseline pipeline16 2924774 req/s, 19.91 s of server CPU in 10.03 s
+  bench-baseline fixed-json 666 us p99, 4.05 s of server CPU in 10.19 s
+  bench-baseline round 3:       2     at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       3     at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       1     at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       2     at 3   uring-app.kexe                      0x2a3cad           kfun:uring.Proactor.Proactor$start$1.invoke#internal + 10301 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       1     at 4   uring-app.kexe                      0x2a8d77           kfun:uring.Proactor.Proactor$start$1.$<bridge-DN>invoke(){}#internal + 23 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       1     at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       3     at 6   uring-app.kexe                      0x2c7e7d           _ZN6Worker19processQueueElementEb + 1709 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       2     at 8   libc.so.6                           0x7fd3cb5ca873     0x0 + 140547626674291 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:     803 uring.UringException: recv failed: errno 104
+  bench-baseline round 3:       2 uring.UringException: recv failed: errno 104    at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 
+  bench-baseline round 3:       2 uring.UringException: recv failed: errno 104    at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 
+  bench-baseline round 3:       2 uring.UringException: recv failed: errno 104    at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 
+  bench-baseline round 3:       3 uring.UringException: recv failed: errno 104    at 3   uring-app.kexe                      0x2a3cad           kfun:uring.Proactor.Proactor$start$1.invoke#internal + 10301 
+  bench-baseline round 3:       2 uring.UringException: recv failed: errno 104    at 4   uring-app.kexe                      0x2a8d77           kfun:uring.Proactor.Proactor$start$1.$<bridge-DN>invoke(){}#internal + 23 
+  bench-baseline round 3:       2 uring.UringException: recv failed: errno 104    at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 
+  bench-baseline round 3:       1 uring.UringException: recv failed: errno 104    at 7   uring-app.kexe                      0x2c773c           _ZN12_GLOBAL__N_113workerRoutineEPv + 108 
+  bench-baseline round 3:       1 uring.UringException: recv failed: errno 104    at 8   libc.so.6                           0x7fd3cb5ca873     0x0 + 140547626674291 
+  bench-baseline round 3:       1 uring.UringException: recv failed: errno 104    at 9   libc.so.6                           0x7fd3cb657b0b     0x0 + 140547627252491 
+  bench-baseline round 3:       4 uring.UringException: recv failed: errno 104uring.UringException: recv failed: errno 104
+round 3: d45b31caa917857e1abcd961084ba941fc4d1935
+  d45b31caa917857e1abcd961084ba941fc4d1935 plaintext  293195 req/s, 19.82 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 json       280317 req/s, 19.72 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 pipeline16 1829988 req/s, 19.91 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 fixed-json 855 us p99, 4.43 s of server CPU in 10.18 s
+round 4: bench-baseline
+  bench-baseline plaintext  297958 req/s, 17.01 s of server CPU in 10.03 s
+  bench-baseline json       305146 req/s, 19.62 s of server CPU in 10.03 s
+  bench-baseline pipeline16 2935714 req/s, 19.96 s of server CPU in 10.04 s
+  bench-baseline fixed-json 834 us p99, 4.09 s of server CPU in 10.19 s
+  bench-baseline round 4:       3     at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       2     at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       2     at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       3     at 3   uring-app.kexe                      0x2a3cad           kfun:uring.Proactor.Proactor$start$1.invoke#internal + 10301 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       1     at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       1     at 7   uring-app.kexe                      0x2c773c           _ZN12_GLOBAL__N_113workerRoutineEPv + 108 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       1     at 9   libc.so.6                           0x7f63866e9b0b     0x0 + 140065433885451 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:     533 uring.UringException: recv failed: errno 104
+  bench-baseline round 4:       3 uring.UringException: recv failed: errno 104    at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 
+  bench-baseline round 4:       3 uring.UringException: recv failed: errno 104    at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 
+  bench-baseline round 4:       1 uring.UringException: recv failed: errno 104    at 3   uring-app.kexe                      0x2a3cad           kfun:uring.Proactor.Proactor$start$1.invoke#internal + 10301 
+  bench-baseline round 4:       2 uring.UringException: recv failed: errno 104    at 4   uring-app.kexe                      0x2a8d77           kfun:uring.Proactor.Proactor$start$1.$<bridge-DN>invoke(){}#internal + 23 
+  bench-baseline round 4:       2 uring.UringException: recv failed: errno 104    at 6   uring-app.kexe                      0x2c7e7d           _ZN6Worker19processQueueElementEb + 1709 
+  bench-baseline round 4:       1 uring.UringException: recv failed: errno 104    at 8   libc.so.6                           0x7f638665c873     0x0 + 140065433307251 
+  bench-baseline round 4:       4 uring.UringException: recv failed: errno 104uring.UringException: recv failed: errno 104
+round 4: d45b31caa917857e1abcd961084ba941fc4d1935
+  d45b31caa917857e1abcd961084ba941fc4d1935 plaintext  304943 req/s, 19.78 s of server CPU in 10.03 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 json       273028 req/s, 19.75 s of server CPU in 10.03 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 pipeline16 1784596 req/s, 19.95 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 fixed-json 1008 us p99, 4.67 s of server CPU in 10.19 s
+round 4: head
+  head       plaintext  296104 req/s, 19.40 s of server CPU in 10.04 s
+  head       json       286365 req/s, 19.87 s of server CPU in 10.04 s
+  head       pipeline16 2807040 req/s, 19.94 s of server CPU in 10.04 s
+  head       fixed-json 797 us p99, 4.38 s of server CPU in 10.19 s
+round 5: d45b31caa917857e1abcd961084ba941fc4d1935
+  d45b31caa917857e1abcd961084ba941fc4d1935 plaintext  295662 req/s, 19.83 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 json       267467 req/s, 19.70 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 pipeline16 1791895 req/s, 19.97 s of server CPU in 10.04 s
+  d45b31caa917857e1abcd961084ba941fc4d1935 fixed-json 901 us p99, 4.63 s of server CPU in 10.20 s
+round 5: head
+  head       plaintext  302020 req/s, 19.43 s of server CPU in 10.04 s
+  head       json       278049 req/s, 19.87 s of server CPU in 10.03 s
+  head       pipeline16 2844230 req/s, 19.95 s of server CPU in 10.03 s
+  head       fixed-json 780 us p99, 4.49 s of server CPU in 10.19 s
+round 5: bench-baseline
+  bench-baseline plaintext  291108 req/s, 17.19 s of server CPU in 10.03 s
+  bench-baseline json       299867 req/s, 19.61 s of server CPU in 10.04 s
+  bench-baseline pipeline16 2850409 req/s, 19.96 s of server CPU in 10.04 s
+  bench-baseline fixed-json 858 us p99, 4.21 s of server CPU in 10.20 s
+  bench-baseline round 5:       4     at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 uring.UringException: recv failed: errno 104
+  bench-baseline round 5:       2     at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 uring.UringException: recv failed: errno 104
+  bench-baseline round 5:       1     at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 uring.UringException: recv failed: errno 104
+  bench-baseline round 5:       1     at 9   libc.so.6                           0x7f5b89d95b0b     0x0 + 140031131474699 uring.UringException: recv failed: errno 104
+  bench-baseline round 5:     676 uring.UringException: recv failed: errno 104
+  bench-baseline round 5:       4 uring.UringException: recv failed: errno 104    at 0   uring-app.kexe                      0x2b60c4           kfun:bench.main$server$1.$invokeCOROUTINE$0.invokeSuspend#internal + 18132 
+  bench-baseline round 5:       1 uring.UringException: recv failed: errno 104    at 1   uring-app.kexe                      0x23d69f           kfun:kotlin.coroutines.native.internal.BaseContinuationImpl#resumeWith(kotlin.Result<kotlin.Any?>){} + 223 
+  bench-baseline round 5:       1 uring.UringException: recv failed: errno 104    at 2   uring-app.kexe                      0x29006e           kfun:kotlinx.coroutines.DispatchedTask#run(){} + 734 
+  bench-baseline round 5:       2 uring.UringException: recv failed: errno 104    at 3   uring-app.kexe                      0x2a3cad           kfun:uring.Proactor.Proactor$start$1.invoke#internal + 10301 
+  bench-baseline round 5:       1 uring.UringException: recv failed: errno 104    at 4   uring-app.kexe                      0x2a8d77           kfun:uring.Proactor.Proactor$start$1.$<bridge-DN>invoke(){}#internal + 23 
+  bench-baseline round 5:       2 uring.UringException: recv failed: errno 104    at 5   uring-app.kexe                      0x2ab5f2           kfun:uring.$<bridge-DN>startThread$lambda$0(kotlin.Function0<kotlin.Unit>){}#internal + 178 
+  bench-baseline round 5:       5 uring.UringException: recv failed: errno 104    at 6   uring-app.kexe                      0x2c7e7d           _ZN6Worker19processQueueElementEb + 1709 
+  bench-baseline round 5:       3 uring.UringException: recv failed: errno 104    at 7   uring-app.kexe                      0x2c773c           _ZN12_GLOBAL__N_113workerRoutineEPv + 108 
+  bench-baseline round 5:       1 uring.UringException: recv failed: errno 104    at 8   libc.so.6                           0x7f5b89d08873     0x0 + 140031130896499 
+  bench-baseline round 5:       3 uring.UringException: recv failed: errno 104uring.UringException: recv failed: errno 104

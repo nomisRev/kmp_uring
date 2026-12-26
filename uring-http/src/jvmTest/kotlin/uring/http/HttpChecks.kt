@@ -22,9 +22,11 @@ import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import uring.NativeMemory
 import uring.Server
 import uring.TcpConnection
 import uring.UringConfig
+import uring.copyToNative
 import uring.getByte
 
 private const val PORT = 18182
@@ -39,6 +41,7 @@ private val X = "x".encodeToByteArray()
 // How HTTP connections end when the server stops (RFC 9112, 9.6). Run by scripts/check-uring.sh.
 fun main() {
     byteClasses()
+    words()
     dates()
     // A handler at work when the server stops: its response is the last, and the request behind it is not taken.
     stopping(GET + GET, LAST) { _, response, entered, go ->
@@ -87,6 +90,80 @@ private fun byteClasses() {
         check(isTchar(b) == (c.toChar() in tchar)) { "tchar $c" }
         check(isHostByte(b) == (c.toChar() in host)) { "host $c" }
         check(isFieldByte(b) == (c in 0x21..0x7E || c >= 0x80 || c == 0x20 || c == 0x09)) { "field $c" }
+    }
+}
+
+// What the parser and the Content-Type check read eight bytes at a time, against a byte at a time: the tests of a word
+// on words of the bytes around their bounds, and parses with each byte at each place across two words.
+private fun words() {
+    val random = Random(2)
+    val edges = intArrayOf(0x00, 0x01, 0x09, 0x0A, 0x0D, 0x1F, 0x20, 0x21, 0x22, 0x7E, 0x7F, 0x80, 0x81, 0xA0, 0xFE, 0xFF)
+    repeat(1_000_000) {
+        var w = 0L
+        for (i in 0 until 8) {
+            val b = if (random.nextInt(4) == 0) random.nextInt(256) else edges[random.nextInt(edges.size)]
+            w = w or (b.toLong() shl (8 * i))
+        }
+        fun first(stops: (Int) -> Boolean) = (0 until 8).firstOrNull { stops((w ushr (8 * it)).toInt() and 0xFF) } ?: 8
+        fun found(mask: Long) = if (mask == 0L) 8 else mask.countTrailingZeroBits() / 8
+        check(found(controls(w)) == first { it < 0x20 || it == 0x7F }) { "controls ${w.toULong().toString(16)}" }
+        check(found(targetStops(w)) == first { it <= 0x20 || it == 0x7F }) { "targetStops ${w.toULong().toString(16)}" }
+    }
+
+    fun parse(head: String): Pair<Int, HttpRequest> {
+        val bytes = head.toByteArray(Charsets.ISO_8859_1)
+        val address = NativeMemory.allocate(bytes.size.toLong())
+        try {
+            copyToNative(bytes, 0, address, bytes.size)
+            val request = HttpRequest()
+            return parseHead(address, bytes.size, request) to request
+        } finally {
+            NativeMemory.free(address, bytes.size.toLong())
+        }
+    }
+    for (k in 0..19) for (m in 0..9) for (c in 0..255) {
+        val b = c.toChar()
+        val a = "a".repeat(k)
+        val z = "z".repeat(m)
+        // A byte in a field value.
+        val (n, request) = parse("GET / HTTP/1.1\r\nHost: h\r\nX: v$a$b${z}w\r\n\r\n")
+        check((n > 0) == isFieldByte(c.toByte())) { "field value with $c after $k: $n" }
+        if (n > 0) check(request.headerValueLength(1) == k + m + 3) { "field value length with $c after $k" }
+        // A byte in a request target.
+        val (t, target) = parse("GET /$a$b$z HTTP/1.1\r\nHost: h\r\n\r\n")
+        check((t > 0) == (c > 0x20 && c != 0x7F)) { "target with $c after $k: $t" }
+        if (t > 0) check(target.targetLength == k + m + 2) { "target length with $c after $k" }
+        // A byte in Host, where a space or tab is trimmed at the end.
+        val (h, _) = parse("GET / HTTP/1.1\r\nHost: h$a$b$z\r\n\r\n")
+        check((h > 0) == (isHostByte(c.toByte()) || m == 0 && (c == 0x20 || c == 0x09))) { "host with $c after $k: $h" }
+    }
+    // Host in any case, once; the version a long and a short.
+    for (name in listOf("host", "HOST", "Host", "hOsT")) {
+        check(parse("GET / HTTP/1.1\r\n$name: h\r\n\r\n").first > 0) { name }
+        check(parse("GET / HTTP/1.1\r\n$name: h\r\nhost: h\r\n\r\n").first == BAD_REQUEST) { "$name twice" }
+    }
+    for (name in listOf("hosu", "gost", "hos0", "Hos\u00f4", "h0st")) {
+        check(parse("GET / HTTP/1.1\r\n$name: h\r\n\r\n").first == BAD_REQUEST) { "$name is not Host" }
+    }
+    for (version in listOf("HTTP/1.0", "HTTP/1.1", "HTTP/1.9")) {
+        val (n, request) = parse("GET / $version\r\nHost: h\r\n\r\n")
+        check(n > 0 && request.minorVersion == (if (version == "HTTP/1.0") 0 else 1)) { version }
+    }
+    for (version in listOf("HTTP/1.a", "HTTP/1./", "HTTP/2.0", "HTTP/0.9", "HTTX/1.1", "http/1.1", "HTTP 1.1", "HTTP/1.1\r\r", "HTTP/1.1\n\n")) {
+        check(parse("GET / $version\r\nHost: h\r\n\r\n").first == BAD_REQUEST) { version }
+    }
+    // The Content-Type check in native memory against the one of an array.
+    val address = NativeMemory.allocate(64)
+    try {
+        repeat(200_000) {
+            val value = ByteArray(random.nextInt(41)) {
+                (if (random.nextInt(8) == 0) edges[random.nextInt(edges.size)] else 0x21 + random.nextInt(0x5E)).toByte()
+            }
+            copyToNative(value, 0, address, value.size)
+            check(fieldValueAt(address, value.size) == fieldValueValid(value)) { value.joinToString { (it.toInt() and 0xFF).toString(16) } }
+        }
+    } finally {
+        NativeMemory.free(address, 64)
     }
 }
 

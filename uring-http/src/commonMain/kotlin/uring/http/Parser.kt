@@ -2,6 +2,9 @@ package uring.http
 
 import uring.copyFromNative
 import uring.getByte
+import uring.getInt
+import uring.getLong
+import uring.getShort
 
 // An HTTP/1.1 request head (RFC 9112, 2-5), parsed in native memory where it lies. The request keeps offsets from
 // the head's address, so a head in a provided buffer is never copied.
@@ -40,7 +43,20 @@ private const val HOST_HIGH = 0x47FF_FFFE_AFFF_FFFEL
 
 internal fun isHostByte(b: Byte): Boolean = b >= 0 && ((if (b < 64) HOST_LOW else HOST_HIGH) ushr b.toInt()) and 1L != 0L
 
-private val HOST_NAME = "host".encodeToByteArray()
+// Eight bytes at a time (SWAR), which on the JVM is one read of memory where a byte at a time is eight. A word is read
+// little-endian, as both architectures read one: the byte at the lowest address is its lowest. Each test sets the high
+// bit of the bytes of its class, exactly up to the first of them: a borrow can set one falsely only above a true one,
+// so the lowest bit set is the first byte of the class, and no bit is set when no byte is in it.
+private const val ONES = 0x0101_0101_0101_0101L
+private const val HIGHS = -0x7F7F_7F7F_7F7F_7F80L // 0x8080_8080_8080_8080
+private const val DELS = 0x7F7F_7F7F_7F7F_7F7FL
+
+/** The bytes of [w] below 0x20 and DEL: the bytes no field value holds, and HTAB, which one does. */
+internal fun controls(w: Long): Long = ((w - 0x2020_2020_2020_2020L) or ((w xor DELS) - ONES)) and w.inv() and HIGHS
+
+/** The bytes of [w] up to SP and DEL: where a request target stops. */
+internal fun targetStops(w: Long): Long = ((w - 0x2121_2121_2121_2121L) or ((w xor DELS) - ONES)) and w.inv() and HIGHS
+
 private val CONTENT_LENGTH = "content-length".encodeToByteArray()
 private val TRANSFER_ENCODING = "transfer-encoding".encodeToByteArray()
 private val CONNECTION = "connection".encodeToByteArray()
@@ -267,11 +283,7 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     request.methodLength = (p - method).toInt()
     p++
     val target = p
-    while (p < end) {
-        val b = getByte(p).toInt() and 0xFF
-        if (b <= 0x20 || b == 0x7F) break
-        p++
-    }
+    p = targetEnd(p, end)
     if (p == end) return HEAD_INCOMPLETE
     if (p == target || getByte(p) != SP) return BAD_REQUEST
     if (!hasTargetForm(target, p, request)) return BAD_REQUEST
@@ -279,16 +291,15 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
     request.targetLength = (p - target).toInt()
     p++
     if (end - p < 10) return if (prefixOfVersion(p, end)) HEAD_INCOMPLETE else BAD_REQUEST
-    if (getInt32(p) != HTTP_ || getByte(p + 4) != '/'.code.toByte() || getByte(p + 5) != '1'.code.toByte() ||
-        getByte(p + 6) != '.'.code.toByte()
-    ) return BAD_REQUEST
-    val minor = getByte(p + 7).toInt()
+    val version = getLong(p)
+    if (version and 0x00FF_FFFF_FFFF_FFFFL != HTTP_1_) return BAD_REQUEST
+    val minor = (version ushr 56).toInt()
     request.minorVersion = when {
         minor == '0'.code -> 0
         minor >= '1'.code && minor <= '9'.code -> 1
         else -> return BAD_REQUEST
     }
-    if (getByte(p + 8) != CR || getByte(p + 9) != LF) return BAD_REQUEST
+    if (getShort(p + 8) != CRLF) return BAD_REQUEST
     p += 10
 
     // *( field-line CRLF ) CRLF (RFC 9112, 5); obs-fold and bare LF are refused.
@@ -334,7 +345,8 @@ internal fun parseHead(address: Long, length: Int, request: HttpRequest): Int {
         val valueStart = (value - address).toInt()
         val valueLength = (valueEnd - value).toInt()
         when (nameLength) {
-            4 -> if (request.equalsIgnoreCaseAt(nameStart, nameLength, HOST_NAME)) {
+            // The name's bytes are tchars: OR 0x20 makes one a lowercase letter only when it is that letter.
+            4 -> if (getInt(name) or 0x2020_2020 == HOST) {
                 // One Host, whose value is a host and port or empty (RFC 9112, 3.2).
                 if (++hosts > 1) return BAD_REQUEST
                 if (!hostBytes(value, valueEnd)) return BAD_REQUEST
@@ -388,17 +400,59 @@ private fun tcharsEnd(from: Long, end: Long): Long {
     return p
 }
 
+/** Where the request target from [from] to [end] stops: at a byte up to SP, or DEL. */
+private fun targetEnd(from: Long, end: Long): Long {
+    var p = from
+    while (end - p >= 8) {
+        val stops = targetStops(getLong(p))
+        if (stops != 0L) return p + (stops.countTrailingZeroBits() ushr 3)
+        p += 8
+    }
+    while (p < end) {
+        val b = getByte(p).toInt() and 0xFF
+        if (b <= 0x20 || b == 0x7F) break
+        p++
+    }
+    return p
+}
+
 /** Where the bytes from [from] to [end] stop being a field value's. */
 private fun fieldBytesEnd(from: Long, end: Long): Long {
     var p = from
+    while (end - p >= 8) {
+        val stops = controls(getLong(p))
+        if (stops == 0L) {
+            p += 8
+            continue
+        }
+        p += stops.countTrailingZeroBits() ushr 3
+        if (getByte(p) != HTAB) return p
+        p++
+    }
     while (p < end && isFieldByte(getByte(p))) p++
     return p
 }
 
-/** Whether the bytes from [from] to [end] are all a Host's. */
+/** Whether the bytes from [from] to [end] are all a Host's: eight a read, the last eight overlapping the others. */
 private fun hostBytes(from: Long, end: Long): Boolean {
     var p = from
-    while (p < end) if (!isHostByte(getByte(p++))) return false
+    if (end - p < 8) {
+        while (p < end) if (!isHostByte(getByte(p++))) return false
+        return true
+    }
+    while (end - p > 8) {
+        if (!hostWord(getLong(p))) return false
+        p += 8
+    }
+    return hostWord(getLong(end - 8))
+}
+
+private fun hostWord(w: Long): Boolean {
+    var shift = 0
+    while (shift < 64) {
+        if (!isHostByte((w ushr shift).toByte())) return false
+        shift += 8
+    }
     return true
 }
 
@@ -548,12 +602,10 @@ private fun hasTargetForm(start: Long, end: Long, request: HttpRequest): Boolean
     return false
 }
 
-// "HTTP" as a little-endian int.
-private const val HTTP_ = 0x50545448
-
-private fun getInt32(p: Long): Int =
-    (getByte(p).toInt() and 0xFF) or ((getByte(p + 1).toInt() and 0xFF) shl 8) or
-        ((getByte(p + 2).toInt() and 0xFF) shl 16) or ((getByte(p + 3).toInt() and 0xFF) shl 24)
+// Little-endian: "HTTP/1." as the seven low bytes of a long, CRLF as a short, "host" as an int.
+private const val HTTP_1_ = 0x002E_312F_5054_5448L
+private const val CRLF: Short = 0x0A0D
+private const val HOST = 0x7473_6F68
 
 private val VERSION = "HTTP/1.".encodeToByteArray()
 

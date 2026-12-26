@@ -7,6 +7,7 @@ import uring.TcpConnection
 import uring.copyMemory
 import uring.copyToNative
 import uring.putByte
+import uring.putShort
 
 /** A response written straight into the connection's native write buffer. */
 class HttpResponse internal constructor(private val connection: TcpConnection) {
@@ -226,9 +227,9 @@ class HttpResponse internal constructor(private val connection: TcpConnection) {
         return at + n
     }
 
+    // Little-endian, as both architectures write it.
     private fun crlf(at: Long): Long {
-        putByte(at, '\r'.code.toByte())
-        putByte(at + 1, '\n'.code.toByte())
+        putShort(at, 0x0A0D)
         return at + 2
     }
 

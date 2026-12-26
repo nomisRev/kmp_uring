@@ -1,10 +1,16 @@
 package uring.http
 
+import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.intrinsics.startCoroutineUninterceptedOrReturn
 import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlin.time.Duration
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.InternalCoroutinesApi
@@ -130,15 +136,18 @@ private val HEAD = "HEAD".encodeToByteArray()
 
 // Fields that HTTP/2 leaves to the connection itself (8.2.2).
 private val CONNECTION_SPECIFIC = listOf("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
-    .map { it.encodeToByteArray() }
+    .map { it.encodeToByteArray() }.toTypedArray()
 
 // How a request head turned out: served, malformed (8.1.1), or larger than the server takes.
 private const val WELL_FORMED = 0
 private const val MALFORMED = 1
 private const val TOO_LARGE = 2
 
-/** One request and its response. A connection keeps those it is done with for its next streams. */
-internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection) : BodySource() {
+/**
+ * One request and its response. A connection keeps those it is done with for its next streams. It is the continuation
+ * its handler ends in, when the handler suspended on its way.
+ */
+internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection) : BodySource(), Continuation<Unit> {
     var id = 0
     val fields = HeaderList()
     val request = HttpRequest().also { it.body = this }
@@ -155,7 +164,12 @@ internal class Http2Stream(val owner: Http2Connection, connection: TcpConnection
 
     /** Its handler still runs, so it does not serve another stream yet. */
     var running = false
-    var job: Job? = null
+
+    // The handler's Job, and its context: the connection's with that Job.
+    var job: CompletableJob? = null
+    override var context: CoroutineContext = EmptyCoroutineContext
+
+    override fun resumeWith(result: Result<Unit>) = owner.handled(this, result.exceptionOrNull())
 
     var head = false
     var contentLength = -1L
@@ -251,6 +265,13 @@ internal class Http2Connection(
 ) {
     private val children = SupervisorJob(context.job)
     private val scope = CoroutineScope(context + children)
+
+    // A handler's context, but for its Job, and its start.
+    private val handlerContext = context.minusKey(Job)
+    private val handle: suspend Http2Stream.() -> Unit = { run(this) }
+
+    // The end of the connection, waiting for its last handler to return.
+    private var handlersEnded: Continuation<Unit>? = null
     private val decoder = HpackDecoder()
 
     // The fields of header blocks that serve no request: trailers, and refused or ignored streams. Mapped when one
@@ -360,7 +381,12 @@ internal class Http2Connection(
                 }
             } finally {
                 children.cancel()
-                withContext(NonCancellable) { children.join() }
+                withContext(NonCancellable) {
+                    // A cancelled handler's Job ends at once, but the handler can run on, as a finally block does,
+                    // and it may use its stream's memory until it returns.
+                    while (handling > 0) suspendCoroutine<Unit> { handlersEnded = it }
+                    children.join()
+                }
                 free()
                 // Ended without a linger, in which the input would be read and dropped.
                 if (flooded) context.job.cancel()
@@ -733,7 +759,7 @@ internal class Http2Connection(
                 respond(s, 413, null, EMPTY, null)
             } else {
                 s.running = true
-                s.job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run(s) }
+                start(s)
             }
         }
     }
@@ -853,7 +879,7 @@ internal class Http2Connection(
         var host = false
         var regular = false
         for (i in 0 until f.count) {
-            if (!valueValid(f, i)) return MALFORMED
+            if (!f.valueValid(i)) return MALFORMED
             if (f.nameLength(i) > 0 && getByte(f.base + f.nameStart(i)) == ':'.code.toByte()) {
                 // Pseudo-header fields come first, each once (8.3).
                 if (regular) return MALFORMED
@@ -901,34 +927,16 @@ internal class Http2Connection(
     private fun trailersValid(): Boolean {
         val f = discarded
         if (f.tooLarge) return true
-        for (i in 0 until f.count) if (!valueValid(f, i) || !regularValid(f, i)) return false
+        for (i in 0 until f.count) if (!f.valueValid(i) || !regularValid(f, i)) return false
         return true
     }
 
-    // 8.2.1: a lowercase name of visible characters, without a colon.
+    // 8.2.1: a lowercase name of visible characters, without a colon, which the list checked as it added the field;
+    // and not one the connection uses (8.2.2).
     private fun regularValid(f: HeaderList, i: Int): Boolean {
-        val length = f.nameLength(i)
-        if (length == 0) return false
-        for (j in 0 until length) {
-            val b = getByte(f.base + f.nameStart(i) + j).toInt() and 0xFF
-            if (b <= 0x20 || b in 0x41..0x5A || b >= 0x7F || b == ':'.code) return false
-        }
+        if (!f.nameRegular(i)) return false
         for (name in CONNECTION_SPECIFIC) if (nameIs(f, i, name)) return false
         return !nameIs(f, i, TE) || valueIs(f, i, TRAILERS)
-    }
-
-    // 8.2.1: no NUL, CR or LF, and no whitespace at either end.
-    private fun valueValid(f: HeaderList, i: Int): Boolean {
-        val start = f.base + f.valueStart(i)
-        val length = f.valueLength(i)
-        for (j in 0 until length) {
-            val b = getByte(start + j).toInt()
-            if (b == 0 || b == '\n'.code || b == '\r'.code) return false
-        }
-        if (length == 0) return true
-        val first = getByte(start).toInt()
-        val last = getByte(start + length - 1).toInt()
-        return first != ' '.code && first != '\t'.code && last != ' '.code && last != '\t'.code
     }
 
     private fun contentLength(f: HeaderList, i: Int): Long {
@@ -948,7 +956,11 @@ internal class Http2Connection(
 
     private fun bytesAre(at: Long, length: Int, expected: ByteArray): Boolean {
         if (length != expected.size) return false
-        for (j in expected.indices) if (getByte(at + j) != expected[j]) return false
+        var j = 0
+        while (j < length) {
+            if (getByte(at + j) != expected[j]) return false
+            j++
+        }
         return true
     }
 
@@ -958,6 +970,37 @@ internal class Http2Connection(
         if (s.contentLength >= 0 && s.received != s.contentLength) return streamError(s.id, PROTOCOL_ERROR)
         if (s.localClosed) return close(s, reset = false)
         wakeBody(s)
+    }
+
+    /**
+     * Starts the handler of [s] in place, as `launch(start = CoroutineStart.UNDISPATCHED)` would, without what a launch
+     * costs: the handler's context is the connection's with a Job of its own, a child of [children] that RST_STREAM and
+     * the connection's end cancel. That changes no dispatcher, and no thread context element that the connection's
+     * coroutine, which reads the frames that start a handler, has not set already. A handler that suspends resumes on
+     * the connection's dispatcher, and ends in [Http2Stream.resumeWith].
+     */
+    private fun start(s: Http2Stream) {
+        val job = Job(children)
+        s.job = job
+        s.context = handlerContext + job
+        val failure = try {
+            if (handle.startCoroutineUninterceptedOrReturn(s, s) === COROUTINE_SUSPENDED) return
+            null
+        } catch (thrown: Throwable) {
+            thrown
+        }
+        handled(s, failure)
+    }
+
+    /** The handler of [s] has returned, or thrown [failure]. Its Job ends as a launched coroutine's would. */
+    internal fun handled(s: Http2Stream, failure: Throwable?) {
+        val job = s.job!!
+        if (failure == null) job.complete() else job.completeExceptionally(failure)
+        if (failure != null && failure !is CancellationException) handleCoroutineException(s.context, failure)
+        if (handling == 0) handlersEnded?.let {
+            handlersEnded = null
+            it.resume(Unit)
+        }
     }
 
     private suspend fun run(s: Http2Stream) {

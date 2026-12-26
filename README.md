@@ -277,6 +277,11 @@ between](results/20261225T151626Z-gh-bisect/summary.md) put the cost on two. b82
 responses) cost both servers: 31% of pipelined requests on Native, 15% on the JVM, and some 10% more CPU time for each
 plaintext request. 478067f cost only the JVM: its routes grew the app's `serve`, with `serveHttp` inlined into it, to
 10,472 bytes of bytecode, past the 8,000 HotSpot compiles at all, so the request loop ran interpreted.
+[Inlining only the loop](results/20261225T175522Z-gh-serve/summary.md) (a8b984b) took the JVM's CPU time a pipelined
+request from 59% over the baseline to 44%. Profiles then put b827873's cost in reads of memory and arrays, copies and a
+clock read per response, not in coroutines, and [07ac591 cut it](results/20261225T182650Z-gh-words/summary.md): pipelined requests
+on Native went from 38% under the baseline to 9%, and their CPU time from 61% over to 4%; on the JVM from 50% over to
+31%. Plaintext and json still cost Native 5-10% more CPU time, and the JVM 5%.
 
 ```sh
 mkdir -p /tmp/a && cp uring-app/build/libs/uring-app-all.jar uring-app/build/bin/linuxArm64/releaseExecutable/uring-app.kexe /tmp/a
